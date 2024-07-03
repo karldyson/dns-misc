@@ -1,0 +1,121 @@
+#!/usr/bin/env perl
+
+use strict;
+use Net::DNS;
+
+my $zone = shift || die "Usage: $0 <zone> [nameserver]\n\tnameserver will be set from SOA MNAME if unspecified\n";
+my $ZONE = uc($zone);
+$zone .= '.' unless $zone =~ m/\./;
+my $ns = shift;
+
+my $r = Net::DNS::Resolver->new;
+$r->usevc(1);
+$r->dnssec(1);
+
+unless($ns) {
+	$r->recurse(1);
+	$r->nameservers('8.8.8.8');
+	my $q = $r->query($zone, 'SOA');
+	die "failed to look up $zone/SOA: ".$r->errorstring."\n" unless $q;
+	$ns = (($q->answer)[0])->mname;
+}
+die "failed to set nameserver\n" unless $ns;
+print "using nameserver $ns for $zone\n";
+
+$r->recurse(0);
+
+my $sigs;
+my $keys;
+
+# find the keys
+$r->nameservers($ns);
+my $q = $r->query("$zone.", 'DNSKEY');
+die "failed to look up keys for $zone: ".$r->errorstring."\n" unless $q;
+for my $rr ($q->answer) {
+	$sigs->{$rr->keytag} = $rr if $rr->type eq 'RRSIG';
+	$keys->{$rr->keytag} = $rr if $rr->type eq 'DNSKEY' && $rr->flags == 257;
+}
+
+my @keep;
+my @remove;
+
+# find parent nameserver...
+my $parent;
+if($zone =~ /\./) {
+	my @fqdn = split /\./, $zone;
+	shift @fqdn;
+	$parent = join('.', @fqdn);
+} else {
+	$parent = '.';
+}
+$parent .= '.' unless $parent =~ m/\./;
+
+print "zone..: $zone\n";
+print "parent: $parent\n";
+$r->recurse(1);
+$r->nameservers('8.8.8.8');
+
+my @parentNs;
+my $q = $r->query($parent, 'NS');
+die "failed to query for parent NS: ".$r->errorstring."\n" unless $q;
+for my $rr ($q->answer) {
+	next unless $rr->type eq 'NS';
+	push @parentNs, $rr->nsdname;
+}
+die "no NS for parent found\n" unless @parentNs > 0;
+#print "parent NS are: ".join(", ", @parentNs)."\n";
+$r->recurse(0);
+
+# find published ds records and determine which are related to keys for current or previous neustar sigs
+$r->dnssec(0);
+$r->nameservers(@parentNs);
+my $q = $r->query("$zone.", 'DS');
+die "failed to look up ds for $zone in the parent: ".$r->errorstring."\n" unless $q;
+my @ds;
+for my $rr ($q->answer) {
+	next unless $rr->type eq 'DS';
+	push @ds, $rr;
+}
+
+# output all the ds records
+print "\n=== CURRENT DS SET FOR $ZONE ===\n\n";
+for my $rr (sort by_tag_then_digtype @ds) {
+	printf "%5d %d %d %s\n", $rr->keytag, $rr->algorithm, $rr->digtype, $rr->digest;
+	if($keys->{$rr->keytag} && !$sigs->{$rr->keytag}) {
+		push @remove, $rr;
+	}
+	elsif(!$keys->{$rr->keytag}) {
+		push @remove, $rr;
+	}
+	else {
+		push @keep, $rr;
+	}
+}
+print "\n";
+
+warn "server 127.0.0.1\n";
+my($tld) = $zone =~ m/(?:\w+\.)?([a-z]+)$/;
+warn "zone $tld.\n";
+for my $rr (@remove) {
+	warn "update del $zone. ".$rr->ttl." DS ".$rr->keytag." ".$rr->algorithm." ".$rr->digtype." ".$rr->digest."\n";
+}
+warn "show\n";
+warn "send\n";
+
+# output the ds records to remove
+print "\n=== REMOVE THE FOLLOWING DS RECORDS FOR $ZONE ===\n\n";
+for my $rr (sort by_tag_then_digtype @remove) {
+	printf "%5d %d %d %s\n", $rr->keytag, $rr->algorithm, $rr->digtype, $rr->digest;
+}
+print "\n";
+
+# output the ds records to keep
+print "\n=== KEEP THE FOLLOWING DS RECORDS FOR $ZONE ===\n\n";
+for my $rr (sort by_tag_then_digtype @keep) {
+	printf "%5d %d %d %s\n", $rr->keytag, $rr->algorithm, $rr->digtype, $rr->digest;
+}
+print "\n";
+
+sub by_tag_then_digtype {
+	$a->keytag <=> $b->keytag || $a->digtype <=> $b->digtype;
+}
