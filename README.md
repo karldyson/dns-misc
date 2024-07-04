@@ -47,6 +47,15 @@ The code determines the nameservers for the parent automatically.
 
 Making it possible to supply this as a CLI parameter is on the TODO list.
 
+## watchSerial
+
+watchSerial [domain] [nameserver]
+
+Basic utility to watch the serial number of  zone.
+
+Defaults to the root, and if a nameserver is not specified, it'll go work out the authoritative
+nameservers for the zone and use one of those.
+
 ## ToDo
 
 * Add ability to specify nameserver(s) for parent zone

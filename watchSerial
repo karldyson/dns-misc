@@ -1,0 +1,56 @@
+#!/usr/bin/env perl
+
+use strict;
+use Net::DNS;
+
+my $zone = shift;
+my $ns = shift;
+
+$zone .= '.' unless $zone =~ m/\./;
+
+my $resolver = new Net::DNS::Resolver;
+$resolver->udp_timeout(1);
+$resolver->tcp_timeout(1);
+$resolver->retry(1);
+
+if($ns) {
+	$resolver->nameservers($ns);
+} else {
+	my $response = $resolver->query($zone, 'SOA');
+	if($response) {
+		my $nameserver;
+		for my $rr ($response->answer) {
+			next unless $rr->type eq 'SOA';
+			$nameserver = $rr->mname;
+			last if $nameserver;
+		}
+		if($nameserver) {
+			$resolver->nameservers($nameserver);
+		} else {
+			die "no nameserver\n";
+		}
+	} else {
+		die "soa query failed: ".$resolver->errorstring."\n";
+	}
+}
+
+print "zone .........: $zone\n";
+print "nameserver(s) : ".join(", ", $resolver->nameservers())."\n";
+my $lastSerial = -1;
+while() {
+	my $response = $resolver->query($zone, 'SOA');
+	my $serial = 0;
+	if($response) {
+		for my $rr ($response->answer) {
+			next unless $rr->type eq 'SOA';
+			$serial = $rr->serial;
+		}
+	} else {
+		die "soa query failed: ".$resolver->errorstring."\n";
+	}
+	if($serial != $lastSerial) {
+		$lastSerial = $serial;
+		print localtime()." :: $serial\n";
+	}
+	sleep 1;
+}
