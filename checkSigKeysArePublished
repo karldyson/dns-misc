@@ -1,0 +1,147 @@
+#!/usr/bin/env perl
+
+use strict;
+use Net::DNS;
+
+my $domain = shift;
+my $ns;
+$ns->{a} = shift || die "Usage: $0 <domain> <nameserver A> <nameserver B>\n";
+$ns->{b} = shift || die "Usage: $0 <domain> <nameserver A> <nameserver B>\n";
+
+my $parent;
+my $tld;
+if($domain =~ /\./) {
+	$tld = (split(/\./, $domain))[-1];
+	my @fqdn = split /\./, $domain;
+	shift @fqdn;
+	$parent = join('.', @fqdn);
+} else {
+	$parent = '.';
+}
+
+print "domain......: $domain\n";
+print "parent......: $parent\n";
+print "nameserver A: ".$ns->{a}."\n";
+print "nameserver B: ".$ns->{b}."\n";
+
+my $r = new Net::DNS::Resolver;
+$r->recurse(1);
+$r->dnssec(1);
+$r->nameservers('8.8.8.8');
+
+my @parentNs;
+my $nsQ = query($parent, 'NS');
+die "failed to query for parent NS: ".$r->errorstring."\n" unless $nsQ;
+for my $rr ($nsQ->answer) {
+	next unless $rr->type eq 'NS';
+	push @parentNs, $rr->nsdname;
+}
+die "no NS for parent found\n" unless @parentNs > 0;
+print "parent NS are: ".join(", ", @parentNs)."\n";
+
+print "\n==+==\n\n";
+
+print "checking if domain has DS at the parent...\n";
+$r->recurse(0);
+$r->nameservers(@parentNs);
+my $dsQ = query($domain, 'DS');
+die "failed to query for DS at parent: ".$r->errorstring."\n" unless $dsQ;
+my @ds;
+my @dsKeytags;
+my $ds;
+for my $rr ($dsQ->answer) {
+	next unless $rr->type eq 'DS';
+	push @ds, $rr;
+	push @dsKeytags, sprintf("%s/%s", $rr->algorithm, $rr->keytag);
+	$ds->{$rr->keytag} = $rr;
+}
+die "no DS found in parent NS\n" unless @ds;
+print "DS records found with keytags: ".join(", ", @dsKeytags)."\n";
+
+print "\n==+==\n\n";
+
+my $data;
+
+# get sig(s) for SOA and DNSKEY from party A along with their published keyset
+checkZoneAgainstServer($ns->{a});
+
+print "\n==+==\n\n";
+
+# get sig(s) for SOA and DNSKEY from party B along with their published keyset
+checkZoneAgainstServer($ns->{b});
+
+print "\n==+==\n\n";
+
+#use Data::Dumper;
+#print Dumper($data);
+
+for my $type (qw/SOA DNSKEY/) {
+	print "checking $type signatures...\n";
+	for my $n (sort keys %$ns) {
+		print " :: from ns $n (".$ns->{$n}.")\n";
+		for my $sig (@{$data->{sigs}->{$ns->{$n}}->{$type}}) {
+			print " :: :: $sig :: ";
+			for my $s (sort keys %$ns) {
+				if($data->{keyset}->{$ns->{$s}}->{keytags}->{$sig}) {
+					print "[$s:  OK] ";
+				} else {
+					print "[$s:FAIL] ";
+				}
+			}
+			print "\n";
+		}
+	}
+	print "\n";
+}
+
+sub query {
+	my $qname = shift;
+	my $qtype = shift;
+	$qname .= '.' unless $qname =~ m/\./;
+	print "query: looking up $qname/$qtype\n";
+	my $q = $r->query($qname, $qtype);
+	if($q) {
+		return $q;
+	} else {
+		return undef;
+	}
+}
+
+sub checkZoneAgainstServer {
+
+	my $ns = shift;
+
+	$r->nameservers($ns);
+	print "looking up details for domain $domain against nameserver ($ns)\n";
+
+	for my $type (qw/SOA DNSKEY/) {
+		my $q = query($domain, $type);
+		die "failed to query $domain/$type at $ns: ".$r->errorstring."\n" unless $q;
+		for my $rr ($q->answer) {
+			push @{$data->{sigs}->{$ns}->{$type}}, $rr->keytag if $rr->type eq 'RRSIG';
+			push @{$data->{sigsWithDetails}->{$ns}->{$type}}, sprintf("%s/%s", $rr->algorithm, $rr->keytag) if $rr->type eq 'RRSIG';
+
+			push @{$data->{keyset}->{$ns}->{keys}}, $rr->keytag if $rr->type eq 'DNSKEY';
+			push @{$data->{keyset}->{$ns}->{keysWithDetails}}, sprintf("%s/%s", $rr->algorithm, $rr->keytag) if $rr->type eq 'DNSKEY';
+
+			$data->{keyset}->{$ns}->{keytags}->{$rr->keytag} = $rr if $rr->type eq 'DNSKEY';
+
+			$data->{keys}->{$rr->keytag}->{flags} = $rr->flags if $rr->type eq 'DNSKEY';
+			$data->{keys}->{$rr->keytag}->{alg} = $rr->algorithm if $rr->type eq 'DNSKEY';
+		}
+		print "$domain/$type has sigs at nameserver $ns: ".join(", ", @{$data->{sigsWithDetails}->{$ns}->{$type}})."\n";
+		print "$domain/$type has keytags at nameserver $ns: ".join(", ", @{$data->{keyset}->{$ns}->{keysWithDetails}})."\n" if $type eq 'DNSKEY';
+	}
+
+	# check DNSKEY sig(s) have DS
+	SIG: for my $sig (@{$data->{sigs}->{$ns}->{DNSKEY}}) {
+		print "checking DNSKEY sig $sig has DS in parent ... ";
+		for(@dsKeytags) {
+			if($ds->{$sig}) {
+				print "OK\n";
+				next SIG;
+			}
+		}
+		print $data->{keys}->{$sig}->{flags} == 257 ? "FAIL (KSK)\n" : "WARN (ZSK)\n";
+	}
+}

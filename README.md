@@ -56,6 +56,19 @@ Basic utility to watch the serial number of  zone.
 Defaults to the root, and if a nameserver is not specified, it'll go work out the authoritative
 nameservers for the zone and use one of those.
 
+## checkSigKeysArePublished
+
+checkSigKeysArePublished <domain> <nameserver a> <nameserver b>
+
+This utility compares the signatures and keysets between two different nameservers to facilitate
+the ability to see if both parties are publishing the keys being used to sign records both by parties.
+
+It's useful when transitioning a zone between two providers in order to ensure that pre and post publication
+of keys is done.
+
+Understanding of the TTLs involved and the timings and wait periods is expected to be understood by the
+operator.
+
 ## ToDo
 
 * Add ability to specify nameserver(s) for parent zone
