@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import os
+import re
 import shutil
 import socket
 import sys
@@ -3023,17 +3025,71 @@ def _dependency_lines(obs: Observations, report: Report, max_paths: int) -> list
     return lines
 
 
-def render(report: Report, verbose: bool = False, out=None) -> None:
+def use_colour(mode: str, stream, environ=None) -> bool:
+    """Colour only for a terminal that can show it, unless told otherwise.
+
+    An explicit --color always wins. See https://no-color.org for NO_COLOR.
+    """
+    if mode != "auto":
+        return mode == "always"
+    environ = os.environ if environ is None else environ
+    if environ.get("NO_COLOR") or environ.get("TERM") == "dumb":
+        return False
+    return stream.isatty()
+
+
+RED, YELLOW, GREEN, CYAN, DIM, BOLD = "1;31", "33", "32", "36", "2", "1"
+SEVERITY_COLOURS = {
+    Severity.OK: GREEN,
+    Severity.INFO: DIM,
+    Severity.NOTE: CYAN,
+    Severity.WARN: YELLOW,
+    Severity.FAIL: RED,
+}
+WORD_COLOURS = {
+    **{word: RED for word in ("BOGUS", "BREAKS", "DEAD", "FAIL", "UNKNOWN")},
+    **{word: RED for word in ("REFUSED", "SERVFAIL", "FORMERR", "NOTIMP", "timeout")},
+    **{word: YELLOW for word in ("INCONSISTENT", "PARTIAL", "SKIPPED", "UNVERIFIABLE", "WARN")},
+    **{word: CYAN for word in ("INSECURE", "NOTE", "STANDBY")},
+    **{word: GREEN for word in ("FIXES", "NOERROR", "OK", "SECURE")},
+}
+WORD_PATTERN = re.compile(r"(?<![\w-])(" + "|".join(WORD_COLOURS) + r")(?![\w-])")
+
+
+class Palette:
+    """Adds colour without changing the text, so that alignment is unaffected."""
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+
+    def paint(self, text: str, colour: str) -> str:
+        return f"\x1b[{colour}m{text}\x1b[0m" if self.enabled and text else text
+
+    def words(self, text: str) -> str:
+        """Colour the status words within a line."""
+        if not self.enabled:
+            return text
+        return WORD_PATTERN.sub(lambda m: self.paint(m[1], WORD_COLOURS[m[1]]), text)
+
+    def tag(self, severity: Severity) -> str:
+        return self.paint(f"{severity.name:<4}", SEVERITY_COLOURS[severity]) + "  "
+
+
+def render(report: Report, verbose: bool = False, out=None, colour: bool = False) -> None:
     out = out or sys.stdout
     obs = report.obs
+    palette = Palette(colour)
+
+    def heading(text: str) -> None:
+        print(f"\n{palette.paint(f'=== {text} ===', BOLD)}", file=out)
 
     def emit(line: Line) -> None:
         if line.detail and not verbose:
             return
-        tag = f"{line.severity.name:<4}  " if line.severity is not None else " " * 6
-        print(f"{tag}{line.text}".rstrip(), file=out)
+        tag = palette.tag(line.severity) if line.severity is not None else " " * 6
+        print(f"{tag}{palette.words(line.text)}".rstrip(), file=out)
 
-    print(f"Domain: {obs.target}", file=out)
+    print(f"Domain: {palette.paint(str(obs.target), BOLD)}", file=out)
     print(f"Root located using: {obs.root_source}", file=out)
     scope = [flag for flag, on in (("--full-path", obs.full_path), ("--ns-domains", obs.ns_domains)) if on]
     print(f"Scope: {' '.join(scope) if scope else 'the domain, with its ancestors chain only'}", file=out)
@@ -3041,31 +3097,35 @@ def render(report: Report, verbose: bool = False, out=None) -> None:
         emit(line)
 
     for name, lines in report.zone_lines.items():
-        print(f"\n=== {name} ===", file=out)
+        heading(str(name))
         section = None
         for line in lines:
             if line.section != section:
                 section = line.section
-                print(f"\n-- {section}", file=out)
+                print(f"\n{palette.paint(f'-- {section}', BOLD)}", file=out)
             emit(line)
 
     if report.chain_lines:
-        print("\n=== F. Chain of trust: all paths ===\n", file=out)
+        heading("F. Chain of trust: all paths")
+        print("", file=out)
         for line in report.chain_lines:
             emit(line)
         print("", file=out)
         for line in report.path_lines:
             emit(line)
     if report.whatif_lines:
-        print("\n=== G. What-if DS ===\n", file=out)
+        heading("G. What-if DS")
+        print("", file=out)
         for line in report.whatif_lines:
             emit(line)
     if report.dependency_lines:
-        print("\n=== Dependencies ===\n", file=out)
+        heading("Dependencies")
+        print("", file=out)
         for line in report.dependency_lines:
             emit(line)
 
-    print("\n=== Summary ===\n", file=out)
+    heading("Summary")
+    print("", file=out)
     all_lines = [line for line in report.all_lines() if line.severity is not None]
     counts = {
         severity: sum(
@@ -3075,15 +3135,21 @@ def render(report: Report, verbose: bool = False, out=None) -> None:
         )
         for severity in Severity
     }
-    print(", ".join(f"{counts[s]} {s.name}" for s in reversed(Severity)), file=out)
+    print(
+        ", ".join(
+            palette.paint(f"{counts[s]} {s.name}", SEVERITY_COLOURS[s] if counts[s] else DIM)
+            for s in reversed(Severity)
+        ),
+        file=out,
+    )
     print(f"Total queries sent: {obs.queries_sent:,}", file=out)
     if report.chains:
         chain = report.chains.get(obs.target)
         if chain is not None:
-            print(f"Chain of trust for {obs.target}: {chain.verdict()}", file=out)
+            print(palette.words(f"Chain of trust for {obs.target}: {chain.verdict()}"), file=out)
     for line in report.whatif_lines:
         if line.text.startswith(("Replace:", "Add")):
-            print(f"What-if: {line.text}", file=out)
+            print(palette.words(f"What-if: {line.text}"), file=out)
     problems = sorted(
         (line for line in all_lines if line.severity >= Severity.WARN and line.in_summary),
         key=lambda line: -line.severity,
@@ -3092,7 +3158,7 @@ def render(report: Report, verbose: bool = False, out=None) -> None:
         text = line.text.strip(" ├└│─")
         named = line.zone is None or text.startswith(f"BOGUS {line.zone}:")
         where = "" if named else f"{line.zone}: "
-        print(f"{line.severity.name:<4}  {where}{text}", file=out)
+        print(f"{palette.tag(line.severity)}{where}{palette.words(text)}", file=out)
 
 
 # ---------------------------------------------------------------------------
@@ -3121,6 +3187,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--retries", type=int, default=2, metavar="N", help="UDP attempts before calling a server unreachable (default 2)")
     parser.add_argument("--jobs", type=int, default=16, metavar="N", help="servers probed in parallel (default 16)")
     parser.add_argument("--max-paths", type=int, default=1000, metavar="N", help="paths to print per list (default 1000)")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="colour the report (default auto: only on a terminal, and not if NO_COLOR is set)")
     parser.add_argument("-v", "--verbose", action="store_true", help="show every result, even where all agree")
     return parser.parse_args(argv)
 
@@ -3230,7 +3297,7 @@ async def run(args: argparse.Namespace) -> int:
         )
     finally:
         progress.stop()
-    render(report, verbose=args.verbose)
+    render(report, verbose=args.verbose, colour=use_colour(args.color, sys.stdout))
     return report.exit_code()
 
 

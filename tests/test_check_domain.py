@@ -11,6 +11,7 @@ import asyncio
 import base64
 import copy
 import io
+import re
 import sys
 from pathlib import Path
 
@@ -1599,6 +1600,65 @@ def test_summary_counts_only_the_lines_shown(healthy):
 class FakeTerminal(io.StringIO):
     def isatty(self) -> bool:
         return True
+
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def render_text(result, colour: bool) -> str:
+    out = io.StringIO()
+    cd.render(result.report, out=out, colour=colour)
+    return out.getvalue()
+
+
+def test_colour_changes_nothing_but_the_colour(world):
+    """Stripped of colour, the report must be identical, including its alignment."""
+    world.add_zone("example.com.")
+    set_ds(world, "example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
+    result = world.run("example.com.", ns_domains=True, candidates=[good_ds(world)])
+    plain = render_text(result, colour=False)
+    coloured = render_text(result, colour=True)
+    assert "\x1b" not in plain
+    assert "\x1b" in coloured
+    assert ANSI.sub("", coloured) == plain
+
+
+def test_severities_and_status_words_are_coloured(world):
+    world.add_zone("example.com.")
+    set_ds(world, "example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
+    coloured = render_text(world.run("example.com."), colour=True)
+    assert "\x1b[1;31mFAIL\x1b[0m  " in coloured
+    assert "\x1b[32mOK  \x1b[0m  " in coloured
+    assert "\x1b[1;31mBOGUS\x1b[0m" in coloured
+    assert "\x1b[1m=== Summary ===\x1b[0m" in coloured
+
+
+def test_status_words_inside_other_words_and_names_are_left_alone():
+    palette = cd.Palette(True)
+    assert palette.words("INSECURE") == "\x1b[36mINSECURE\x1b[0m"
+    assert palette.words("OK-host.example. NOK") == "OK-host.example. NOK"
+
+
+def test_zero_counts_are_dimmed_rather_than_alarming(healthy):
+    coloured = render_text(healthy.run("example.com."), colour=True)
+    assert "\x1b[2m0 FAIL\x1b[0m" in coloured
+
+
+@pytest.mark.parametrize(
+    "mode, terminal, environ, expected",
+    [
+        ("auto", True, {"TERM": "xterm-256color"}, True),
+        ("auto", False, {"TERM": "xterm-256color"}, False),
+        ("auto", True, {"TERM": "dumb"}, False),
+        ("auto", True, {"NO_COLOR": "1"}, False),
+        ("auto", True, {"NO_COLOR": ""}, True),
+        ("always", False, {"NO_COLOR": "1"}, True),
+        ("never", True, {}, False),
+    ],
+)
+def test_colour_is_only_used_where_suitable(mode, terminal, environ, expected):
+    stream = FakeTerminal() if terminal else io.StringIO()
+    assert cd.use_colour(mode, stream, environ) is expected
 
 
 def run_with_progress(stream) -> str:
