@@ -788,7 +788,16 @@ def test_serial_mismatch_is_reported_with_its_spread(healthy):
     clone = healthy.copy_for(ip, healthy.zones[N("example.com.")])
     clone.set("example.com.", T.SOA, "ns1.example.com. hostmaster.example.com. 150 2 3 4 5")
     result = healthy.run("example.com.")
-    assert "SOA serials differ across servers (spread 50)" in result.fails()
+    assert "SOA serials differ across servers (spread 50)" in result.warns()
+
+
+def test_serial_mismatch_is_a_warning_because_dns_is_loosely_coherent(healthy):
+    ip = healthy.ips_of("example.com.")[1]
+    clone = healthy.copy_for(ip, healthy.zones[N("example.com.")])
+    clone.set("example.com.", T.SOA, "ns1.example.com. hostmaster.example.com. 150 2 3 4 5")
+    result = healthy.run("example.com.")
+    assert "SOA serials" not in result.fails()
+    assert result.code == 1
 
 
 def test_other_soa_fields_are_reported_separately(healthy):
@@ -1176,7 +1185,7 @@ def test_bogus_target_still_completes_every_section(world):
     set_ds(world, "example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
     result = world.run("example.com.")
     assert result.chain("example.com.").state == "BOGUS"
-    assert "SOA serials differ" in result.fails()  # section C
+    assert "SOA serials differ" in result.warns()  # section C
     for heading in ("A. Delegation", "B. Reachability", "C. Zone version", "D. RRset", "E. DNSSEC", "F. Chain"):
         assert heading in result.text
     assert "=== Summary ===" in result.text
@@ -1571,6 +1580,82 @@ def test_trust_anchor_file_with_no_records_is_an_error(tmp_path):
 # ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
+
+
+def test_summary_gives_the_total_queries_sent(healthy):
+    result = healthy.run("example.com.")
+    summary = result.text.split("=== Summary ===")[1]
+    assert f"Total queries sent: {len(healthy.requests):,}" in summary
+
+
+def test_summary_counts_only_the_lines_shown(healthy):
+    result = healthy.run("example.com.")
+    shown = sum(
+        1 for line in result.text.split("=== Summary ===")[0].splitlines() if line.startswith("OK ")
+    )
+    assert f" {shown} OK" in result.text.split("=== Summary ===")[1]
+
+
+class FakeTerminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def run_with_progress(stream) -> str:
+    async def go():
+        progress = cd.Progress(cd.Prober(None), stream=stream)
+        progress.set("Checking example.com.")
+        progress.start()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        progress.stop()
+
+    asyncio.run(go())
+    return stream.getvalue()
+
+
+def test_progress_draws_on_a_terminal_and_clears_itself():
+    written = run_with_progress(FakeTerminal())
+    assert "Checking example.com. (0 queries, 0s)" in written
+    assert written.endswith("\r\x1b[K")
+
+
+def test_progress_writes_nothing_when_not_a_terminal():
+    assert run_with_progress(io.StringIO()) == ""
+
+
+def test_progress_line_never_wraps():
+    async def go():
+        progress = cd.Progress(cd.Prober(None), stream=FakeTerminal())
+        progress.set("x" * 200)
+        return progress.line(40)
+
+    assert len(asyncio.run(go())) == 39
+
+
+def test_every_stage_reports_progress(provider_world):
+    stages: list[str] = []
+
+    async def go():
+        collector = cd.Collector(
+            cd.Prober(provider_world, retries=1), now=NOW, progress=stages.append
+        )
+        return await collector.run(N("example.com."), ns_domains=True)
+
+    obs = asyncio.run(go())
+    cd.analyse(obs, provider_world.anchors, progress=stages.append)
+    for expected in (
+        "Locating the root servers",
+        "Walking the delegation: asking . about com.",
+        "Finding the addresses of ns1.provider.org.",
+        "Checking example.com. on 1 address(es)",
+        "Fetching chain of trust data for org.",
+        "Validating the chain of trust at example.com.",
+        "Analysing provider.org.",
+        "Listing the chain of trust paths",
+        "Tracing dependencies",
+    ):
+        assert expected in stages
 
 
 def test_minus_6_without_an_ipv6_route_is_a_usage_error(monkeypatch, capsys):

@@ -20,13 +20,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import shutil
 import socket
 import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Iterable, Iterator, Protocol
+from typing import Callable, Iterable, Iterator, Protocol
 
 try:
     import dns._features
@@ -539,14 +540,71 @@ def prefixes_of(name: Name) -> Iterator[Name]:
         yield Name(labels[start:])
 
 
+def no_progress(stage: str) -> None:
+    """The default progress callback, for when nobody is watching."""
+
+
+class Progress:
+    """One self-updating status line on stderr, only if stderr is a terminal.
+
+    The report goes to stdout, and this line is cleared before it is printed,
+    so piped or redirected output is never affected.
+    """
+
+    FRAMES = "|/-\\"
+    INTERVAL = 0.1
+
+    def __init__(self, prober: Prober, stream=None) -> None:
+        self.prober = prober
+        self.stream = sys.stderr if stream is None else stream
+        self.enabled = self.stream.isatty()
+        self.stage = "Starting"
+        self._started = time.monotonic()
+        self._frame = 0
+        self._task: asyncio.Task | None = None
+
+    def set(self, stage: str) -> None:
+        self.stage = stage
+
+    def line(self, width: int) -> str:
+        frame = self.FRAMES[self._frame % len(self.FRAMES)]
+        elapsed = time.monotonic() - self._started
+        text = f"{frame} {self.stage} ({self.prober.queries_sent:,} queries, {elapsed:.0f}s)"
+        return text[: max(width - 1, 1)]  # a wrapped line couldn't be redrawn in place
+
+    def _draw(self) -> None:
+        width = shutil.get_terminal_size().columns
+        self.stream.write("\r\x1b[K" + self.line(width))
+        self.stream.flush()
+        self._frame += 1
+
+    async def _tick(self) -> None:
+        while True:
+            self._draw()
+            await asyncio.sleep(self.INTERVAL)
+
+    def start(self) -> None:
+        if self.enabled:
+            self._task = asyncio.create_task(self._tick())
+
+    def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+            self.stream.write("\r\x1b[K")
+            self.stream.flush()
+
+
 class Collector:
     def __init__(
         self,
         prober: Prober,
         root_resolver: str | None = None,
         now: float | None = None,
+        progress: Callable[[str], None] = no_progress,
     ) -> None:
         self.prober = prober
+        self.progress = progress
         self.root_resolver = root_resolver
         self.now = time.time() if now is None else now
         self.zones: dict[Name, ZoneData] = {}
@@ -563,6 +621,7 @@ class Collector:
     # -- locating the root ---------------------------------------------------
 
     async def bootstrap(self) -> None:
+        self.progress("Locating the root servers")
         root = ZoneData(dns.name.root)
         self.zones[root.name] = root
         hints = self._hint_addresses()
@@ -714,6 +773,7 @@ class Collector:
             return known
         if not zone.addresses:
             return Cut("unreachable")
+        self.progress(f"Walking the delegation: asking {zone.name} about {prefix}")
         answers = await self._parent_answers(zone, prefix)
         kinds = {answer.kind for answer in answers.values()}
         if kinds & {"referral", "auth"}:
@@ -803,6 +863,7 @@ class Collector:
             return known
         if name in self._resolving:
             return HostLookup(name, "cycle")
+        self.progress(f"Finding the addresses of {name}")
         self._resolving.add(name)
         try:
             lookup = await self._lookup_host(name)
@@ -907,6 +968,7 @@ class Collector:
         for name in zone.in_domain_hosts():
             questions += [(name, A), (name, AAAA)]
         questions += zone.extra_checks
+        self.progress(f"Checking {zone.name} on {len(zone.addresses)} address(es)")
 
         async def ask(ip: str, proto: str, name: Name, rdtype) -> None:
             probe = await self.prober.query(ip, proto, name, rdtype)
@@ -923,6 +985,7 @@ class Collector:
         await self._collect_parent_ds(zone)
 
     async def collect_chain(self, zone: ZoneData) -> None:
+        self.progress(f"Fetching chain of trust data for {zone.name}")
         await asyncio.gather(
             *(
                 self._fetch(zone.probes, ip, zone.name, rdtype)
@@ -1702,9 +1765,12 @@ def _apply_ds_authentication(
     return ("BOGUS", why + problems) if problems else (state, why)
 
 
-def build_chains(obs: Observations, anchors: list) -> dict[Name, Chain]:
+def build_chains(
+    obs: Observations, anchors: list, progress: Callable[[str], None] = no_progress
+) -> dict[Name, Chain]:
     chains: dict[Name, Chain] = {}
     for name in obs.chain_zones:  # shortest first, so parents come first
+        progress(f"Validating the chain of trust at {name}")
         zone = obs.zones[name]
         parent = chains.get(zone.parent) if zone.parent is not None else None
         parent_zone = obs.zones.get(zone.parent) if zone.parent is not None else None
@@ -2128,7 +2194,8 @@ def analyse_serials(zone: ZoneData, obs: Observations) -> list[Line]:
         add(Severity.OK, f"SOA serial {serial} on all {len(where)} address and transport combinations.")
     else:
         spread = max(serials) - min(serials)
-        add(Severity.FAIL, f"SOA serials differ across servers (spread {spread}):")
+        # DNS is loosely coherent, so servers can legitimately be a version apart.
+        add(Severity.WARN, f"SOA serials differ across servers (spread {spread}):")
         for serial, where in sorted(serials.items()):
             add(None, f"    {serial}: {servers_text(where)}")
     if len(fields) > 1:
@@ -2761,6 +2828,7 @@ def analyse(
     anchors: list,
     candidates: list | None = None,
     max_paths: int = 1000,
+    progress: Callable[[str], None] = no_progress,
 ) -> Report:
     report = Report(obs)
     assert obs.walk is not None
@@ -2769,8 +2837,9 @@ def analyse(
         _report_not_apex(obs, report)
         return report
 
-    report.chains = build_chains(obs, anchors)
+    report.chains = build_chains(obs, anchors, progress)
     for name in obs.full_zones:
+        progress(f"Analysing {name}")
         zone = obs.zones[name]
         chain = report.chains[name]
         report.zone_lines[name] = (
@@ -2783,12 +2852,14 @@ def analyse(
     for name in obs.chain_zones:
         report.chain_lines += chain_lines(report.chains[name], report.chains, obs)
 
+    progress("Listing the chain of trust paths")
     for name in obs.full_zones:
         lineage = _lineage(report.chains[name])
         paths = enumerate_chain_paths(lineage)
         report.paths[name] = paths
         report.path_lines += _path_lines(name, paths, max_paths)
 
+    progress("Tracing dependencies")
     _propagate_ns_faults(obs, report)
     if obs.full_path or obs.ns_domains:
         report.dependency_lines = _dependency_lines(obs, report, max_paths)
@@ -2997,13 +3068,15 @@ def render(report: Report, verbose: bool = False, out=None) -> None:
     print("\n=== Summary ===\n", file=out)
     all_lines = [line for line in report.all_lines() if line.severity is not None]
     counts = {
-        severity: sum(1 for line in all_lines if line.severity == severity and line.in_summary)
+        severity: sum(
+            1
+            for line in all_lines
+            if line.severity == severity and line.in_summary and (verbose or not line.detail)
+        )
         for severity in Severity
     }
-    print(
-        ", ".join(f"{counts[s]} {s.name}" for s in reversed(Severity)) + f"; {obs.queries_sent} queries sent",
-        file=out,
-    )
+    print(", ".join(f"{counts[s]} {s.name}" for s in reversed(Severity)), file=out)
+    print(f"Total queries sent: {obs.queries_sent:,}", file=out)
     if report.chains:
         chain = report.chains.get(obs.target)
         if chain is not None:
@@ -3128,7 +3201,8 @@ async def run(args: argparse.Namespace) -> int:
         jobs=args.jobs,
         disabled_families=disabled,
     )
-    collector = Collector(prober, root_resolver=args.root_resolver)
+    progress = Progress(prober)
+    collector = Collector(prober, root_resolver=args.root_resolver, progress=progress.set)
     if no_route:
         collector.notes.append(
             Line(
@@ -3137,13 +3211,25 @@ async def run(args: argparse.Namespace) -> int:
                 section="Root",
             )
         )
-    obs = await collector.run(
-        target,
-        full_path=args.full_path,
-        ns_domains=args.ns_domains,
-        extra_checks=checks,
-    )
-    report = analyse(obs, anchors, candidates, max_paths=args.max_paths)
+    progress.start()
+    try:
+        obs = await collector.run(
+            target,
+            full_path=args.full_path,
+            ns_domains=args.ns_domains,
+            extra_checks=checks,
+        )
+        # In a thread, so the progress line keeps moving during signature checks.
+        report = await asyncio.to_thread(
+            analyse,
+            obs,
+            anchors,
+            candidates,
+            max_paths=args.max_paths,
+            progress=progress.set,
+        )
+    finally:
+        progress.stop()
     render(report, verbose=args.verbose)
     return report.exit_code()
 
