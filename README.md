@@ -106,7 +106,10 @@ This one is Python, and needs dnspython in a virtual environment:
 * **RRset consistency:** SOA, NS, DNSKEY, CDS, CDNSKEY, NSEC3PARAM, A, AAAA, MX, TXT, CAA and HTTPS
   at the apex, the addresses of in-domain nameservers, and anything added with `--check`.
 * **Signing:** whether the zone is signed, with or without a DS, along with signature validity,
-  algorithm rules and CDS/CDNSKEY. A signed zone with no DS gets the DS records it could publish.
+  algorithm rules and CDS/CDNSKEY. Every authoritative answer is searched for DNSKEY, RRSIG, NSEC and
+  NSEC3 records, so the verdict says whether the zone was found unsigned (and how many answers were
+  looked at), couldn't be checked because nothing answered, or carries signatures without a
+  published DNSKEY. A signed zone with no DS gets the DS records it could publish.
 * **Chain of trust:** every path from the root trust anchors to the zone's data, each listed with its
   status. Differing answers are grouped into variants, and each variant of the DS set is checked
   against each variant of the DNSKEY set, which catches faults that only appear when a resolver

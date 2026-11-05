@@ -1715,6 +1715,60 @@ def check_ds_denial(
 
 
 @dataclass
+class SigningEvidence:
+    """DNSSEC records seen in the zone's own authoritative answers.
+
+    A zone is looked at for signing whether or not it has a DS, so this records
+    what was found, and how much was looked at, even when the answer is nothing.
+    """
+
+    answers: int = 0
+    servers: set[str] = field(default_factory=set)
+    dnskey: bool = False
+    rrsig_types: set[str] = field(default_factory=set)
+    denial: set[str] = field(default_factory=set)  # NSEC, NSEC3
+    with_records: set[str] = field(default_factory=set)
+
+    @property
+    def any_records(self) -> bool:
+        return bool(self.dnskey or self.rrsig_types or self.denial)
+
+    def found_text(self) -> str:
+        parts = []
+        if self.rrsig_types:
+            parts.append("RRSIG on " + ", ".join(sorted(self.rrsig_types)))
+        parts += sorted(self.denial)
+        return "; ".join(parts)
+
+    def looked_text(self) -> str:
+        return f"{self.answers} answer(s) from {len(self.servers)} server(s)"
+
+
+def signing_evidence(zone: ZoneData) -> SigningEvidence:
+    evidence = SigningEvidence()
+    for (ip, _, _, _), probe in zone.probes.items():
+        if ip not in zone.addresses or not probe.answered or not probe.aa or probe.msg is None:
+            continue
+        evidence.answers += 1
+        evidence.servers.add(ip)
+        for rrset in probe.msg.answer + probe.msg.authority:
+            if not rrset.name.is_subdomain(zone.name):
+                continue
+            found = False
+            if rrset.rdtype == DNSKEY and rrset.name == zone.name and len(rrset):
+                evidence.dnskey = found = True
+            elif rrset.rdtype == RRSIG:
+                evidence.rrsig_types.add(dns.rdatatype.to_text(rrset.covers))
+                found = True
+            elif rrset.rdtype in (NSEC, NSEC3):
+                evidence.denial.add(dns.rdatatype.to_text(rrset.rdtype))
+                found = True
+            if found:
+                evidence.with_records.add(ip)
+    return evidence
+
+
+@dataclass
 class Chain:
     """Everything known about one zone's place in the chain of trust."""
 
@@ -1738,6 +1792,7 @@ class Chain:
     state: str = "UNKNOWN"
     inherited_from: Name | None = None
     reasons: list[str] = field(default_factory=list)
+    signing: SigningEvidence = field(default_factory=SigningEvidence)
 
     @property
     def dead_entries(self) -> list[tuple[str, Entry]]:
@@ -1772,10 +1827,24 @@ class Chain:
             return "INCONSISTENT (secure on some paths, insecure on others)"
         if self.state == "INSECURE" and any(v.rrset is not None for v in self.key_variants):
             return "INSECURE (signed, but no DS: an island)"
-        if self.state == "INSECURE" and not self.key_variants:
+        if self.state == "INSECURE" and self.parent is not None:
             source = "proven by the parent" if self.signed_parent else "in the parent"
-            return f"INSECURE (no DS {source}; the zone's own signing couldn't be checked)"
+            return f"INSECURE (no DS {source}; {self.signing_text()})"
         return self.state
+
+    def signing_text(self) -> str:
+        """What was found when looking for the zone's own signing."""
+        evidence = self.signing
+        if not self.key_variants or not evidence.answers:
+            return "the zone's own signing couldn't be checked: no server answered"
+        if evidence.any_records and not evidence.dnskey:
+            return f"no DNSKEY, but {evidence.found_text()} found"
+        if not evidence.any_records:
+            return (
+                "zone unsigned: no DNSKEY, RRSIG, NSEC or NSEC3 in "
+                + evidence.looked_text()
+            )
+        return "zone signed"
 
 
 def wrong_side_reason(zone: Name):
@@ -1856,6 +1925,7 @@ def build_chain(
     zone: ZoneData, parent: Chain | None, parent_zone: ZoneData | None, anchors: list, now: float
 ) -> Chain:
     chain = Chain(zone.name, parent, now, anchors=anchors if parent is None else [])
+    chain.signing = signing_evidence(zone)
     chain.key_server_count = len(zone.addresses)
     chain.key_variants, chain.key_unusable = group_variants(
         apex_probes(zone, zone.name, DNSKEY), zone.name, DNSKEY
@@ -2749,7 +2819,21 @@ def analyse_signing(zone: ZoneData, chain: Chain, obs: Observations) -> list[Lin
         add(Severity.FAIL, "BOGUS: the parent has a DS, but the zone is unsigned.")
     else:
         state = "unsigned, no DS"
-        add(Severity.INFO, "Zone is unsigned and has no DS.")
+        if not chain.signing.any_records:
+            add(
+                Severity.INFO,
+                "Zone is unsigned and has no DS: no DNSKEY, RRSIG, NSEC or NSEC3 in "
+                + chain.signing.looked_text()
+                + ".",
+            )
+    if not signed and chain.signing.any_records:
+        # Signatures without keys: a partly signed zone, or one mid-transition.
+        add(
+            Severity.WARN,
+            f"No DNSKEY is published, but answers carry DNSSEC records: "
+            f"{chain.signing.found_text()} (from {servers_text(chain.signing.with_records)}). "
+            "The zone may be partly signed or part-way through being signed or unsigned.",
+        )
 
     if signed:
         _analyse_signatures(zone, signed, now, add)

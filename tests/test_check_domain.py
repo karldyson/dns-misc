@@ -787,7 +787,8 @@ def test_verdict_is_insecure_when_no_ds_is_proven_and_nothing_answers(world):
     chain = world.run("example.com.").chain("example.com.")
     assert chain.state == "INSECURE"
     assert chain.verdict() == (
-        "INSECURE (no DS proven by the parent; the zone's own signing couldn't be checked)"
+        "INSECURE (no DS proven by the parent; the zone's own signing couldn't be "
+        "checked: no server answered)"
     )
 
 
@@ -2108,13 +2109,13 @@ def test_allow_range_is_a_command_line_option():
 # ---------------------------------------------------------------------------
 
 
-def split_world(world, serve=True):
+def split_world(world, serve=True, **zone_options):
     """example.com. delegated to ns1/ns2, while the zone itself lists ns3/ns4.
 
     With serve, ns3/ns4 hold their own copy of the zone, so the two sets can be
     made to answer differently; otherwise their addresses don't answer.
     """
-    zone = world.add_zone("example.com.")
+    zone = world.add_zone("example.com.", **zone_options)
     ips = [world.allocate(), world.allocate()]
     zone.set("ns3.example.com.", T.A, ips[0])
     zone.set("ns4.example.com.", T.A, ips[1])
@@ -2199,3 +2200,44 @@ def test_differing_ns_answers_from_the_zone_are_separate_sets(healthy):
     result = healthy.run("example.com.")
     labels = [view.label for view in result.obs.ns_views[N("example.com.")]]
     assert labels == ["the parent's NS set (also the zone's NS set A)", "the zone's NS set B"]
+
+
+# ---------------------------------------------------------------------------
+# Looking for signing whether or not there is a DS
+# ---------------------------------------------------------------------------
+
+
+def test_unsigned_zone_says_what_was_looked_at(world):
+    world.add_zone("example.com.", signed=False, ds=False)
+    result = world.run("example.com.")
+    verdict = result.chain("example.com.").verdict()
+    assert re.fullmatch(
+        r"INSECURE \(no DS proven by the parent; zone unsigned: no DNSKEY, RRSIG, NSEC or "
+        r"NSEC3 in \d+ answer\(s\) from 2 server\(s\)\)",
+        verdict,
+    ), verdict
+    assert "Zone is unsigned and has no DS: no DNSKEY, RRSIG, NSEC or NSEC3 in" in result.text
+
+
+def test_signatures_without_a_dnskey_are_reported(world):
+    zone = world.add_zone("example.com.", ds=False)
+    del zone.records[(zone.name, T.DNSKEY)]
+    result = world.run("example.com.")
+    assert "No DNSKEY is published, but answers carry DNSSEC records: RRSIG on" in result.warns()
+    verdict = result.chain("example.com.").verdict()
+    assert "no DNSKEY, but RRSIG on" in verdict and "SOA" in verdict
+    assert "Zone is unsigned and has no DS" not in result.text
+
+
+def test_signed_island_is_still_reported_as_signed(world):
+    world.add_zone("example.com.", ds=False)
+    assert "an island" in world.run("example.com.").chain("example.com.").verdict()
+
+
+def test_each_ns_set_says_whether_its_zone_is_signed(world):
+    split_world(world, serve=False, signed=False, ds=False)
+    result = world.run("example.com.")
+    parent_summary = result.text.split("The parent's NS set:")[1].split("The zone's NS set:")[0]
+    assert "zone unsigned: no DNSKEY, RRSIG, NSEC or NSEC3 in" in parent_summary
+    zone_summary = result.text.split("The zone's NS set:")[1].split("FAIL")[0]
+    assert "signing couldn't be checked: no server answered" in zone_summary
