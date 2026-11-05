@@ -126,6 +126,10 @@ its own faults separate from the inherited one.
 Exit code: 0 no issues, 1 warnings only, 2 failures, 3 usage or runtime error. NOTE and INFO lines
 don't affect it, and neither do what-if verdicts.
 
+While it runs, a status line on stderr shows the current step, queries so far and elapsed time. It
+only appears when stderr is a terminal and is cleared before the report prints; add `2>/dev/null` to
+hide it. The summary gives the total queries sent, including retries.
+
 ### Testing a DS before publishing it
 
 `--ds` and `--ds-file` take full DS records, bare `tag alg digtype digest` or BIND `dsset-` files. Each
@@ -160,8 +164,9 @@ The cost grows quickly. For example, on a typical connection in November 2026:
 
 * Results come from one vantage point. Other anycast instances of the same address may behave
   differently.
-* Data that changes during the run, such as a serial mid-propagation, shows as an inconsistency. Busy
-  zones such as `com.` often show this, so re-run to see whether it settles.
+* Data that changes during the run shows as an inconsistency. DNS is loosely coherent, so differing
+  SOA serials are a WARN, not a FAIL. Busy zones such as `com.` often show this, so re-run to see
+  whether a difference settles.
 * Consistency checks cover the RRsets listed above, not the whole zone.
 * The larger scopes send many queries, including to the root and TLD servers. Rate limiting could
   look like an unreachable server, so re-check a timeout on its own before believing it.
