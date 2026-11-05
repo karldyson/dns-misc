@@ -152,8 +152,14 @@ By default the domain gets the full checks, and its ancestors get only the chain
 | `--ns-domains`              | The domain and its nameservers' zones, transitively | Ancestors of all of those  |
 | `--full-path --ns-domains`  | Everything reachable through either relationship    | None                       |
 
-Either flag adds a dependency tree and a list of every dependency path, each with its worst status.
-Each zone is only checked once, and cycles such as `com.` and `gtld-servers.net.` are handled.
+Either flag adds a dependency tree and a list of every dependency path. In both, `[ns]` means the zone
+hosts a nameserver of the zone to its left, and `[path]` means it's that zone's parent. Each path's
+status is the worst zone after the first, with any problem hop marked, and a path stops where the next
+zone would repeat. Each zone is only checked once, and cycles such as `com.` and `gtld-servers.net.`
+are handled.
+
+A nameserver name that doesn't exist isn't a dependency, so it adds no zones to the checks. It's
+reported as a failure, and shown as a leaf in the tree.
 
 The cost grows quickly. For example, on a typical connection in November 2026:
 
