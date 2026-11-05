@@ -121,6 +121,7 @@ its own faults separate from the inherited one.
     --retries N         UDP attempts before calling a server unreachable (default 2)
     --jobs N            servers probed in parallel (default 16)
     --max-paths N       paths to print per list (default 1000)
+    --color WHEN        colour the report: auto (default), always or never
     -v                  show every result, even where all agree
 
 Exit code: 0 no issues, 1 warnings only, 2 failures, 3 usage or runtime error. NOTE and INFO lines
@@ -129,6 +130,9 @@ don't affect it, and neither do what-if verdicts.
 While it runs, a status line on stderr shows the current step, queries so far and elapsed time. It
 only appears when stderr is a terminal and is cleared before the report prints; add `2>/dev/null` to
 hide it. The summary gives the total queries sent, including retries.
+
+The report is coloured when stdout is a terminal, unless `NO_COLOR` is set or `TERM` is `dumb`. To keep
+the colour when paging, use `--color always | less -R`.
 
 ### Testing a DS before publishing it
 
