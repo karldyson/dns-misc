@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import dataclasses
+import ipaddress
 import os
 import re
 import shutil
@@ -258,10 +260,12 @@ class Prober:
         retries: int = 2,
         jobs: int = 16,
         disabled_families: dict[int, str] | None = None,
+        policy: AddressPolicy | None = None,
     ) -> None:
         self.transport = transport
         self.retries = max(1, retries)
         self.disabled: dict[int, str] = dict(disabled_families or {})
+        self.policy = policy if policy is not None else AddressPolicy()
         self.queries_sent = 0
         self._semaphore = asyncio.Semaphore(max(1, jobs))
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -275,7 +279,7 @@ class Prober:
     async def query(
         self, ip: str, proto: str, qname: Name, qtype: dns.rdatatype.RdataType
     ) -> Probe:
-        reason = self.disabled.get(ip_family(ip))
+        reason = self.disabled.get(ip_family(ip)) or self.policy.skip_reason(ip)
         if reason is not None:
             return Probe(ip, proto, qname, qtype, "skipped", reason)
         key = (ip, proto, qname, qtype)
@@ -337,6 +341,87 @@ class Prober:
 
 def ip_family(ip: str) -> int:
     return 6 if ":" in ip else 4
+
+
+#: Named special-purpose ranges, for readable reasons. Anything else Python's
+#: ipaddress doesn't consider globally reachable (it follows the IANA
+#: special-purpose registries) gets a generic reason.
+SPECIAL_RANGES = [
+    (ipaddress.ip_network(net), reason)
+    for net, reason in (
+        ("0.0.0.0/8", "'this network' (RFC 791)"),
+        ("10.0.0.0/8", "private (RFC 1918)"),
+        ("100.64.0.0/10", "shared address space (RFC 6598)"),
+        ("127.0.0.0/8", "loopback"),
+        ("169.254.0.0/16", "link-local"),
+        ("172.16.0.0/12", "private (RFC 1918)"),
+        ("192.0.2.0/24", "documentation (RFC 5737)"),
+        ("192.168.0.0/16", "private (RFC 1918)"),
+        ("198.18.0.0/15", "benchmarking (RFC 2544)"),
+        ("198.51.100.0/24", "documentation (RFC 5737)"),
+        ("203.0.113.0/24", "documentation (RFC 5737)"),
+        ("224.0.0.0/4", "multicast"),
+        ("240.0.0.0/4", "reserved (RFC 1112)"),
+        ("::/128", "unspecified"),
+        ("::1/128", "loopback"),
+        ("100::/64", "discard-only (RFC 6666)"),
+        ("2001:db8::/32", "documentation (RFC 3849)"),
+        ("3fff::/20", "documentation (RFC 9637)"),
+        ("fc00::/7", "unique local (RFC 4193)"),
+        ("fe80::/10", "link-local"),
+        ("ff00::/8", "multicast"),
+    )
+]
+
+
+class AddressPolicy:
+    """Which addresses may be queried.
+
+    Addresses that aren't globally routable (loopback, RFC 1918, documentation
+    and the like) are skipped by default: querying them tests the local network,
+    not the zone. Ranges in `allowed` are queried anyway.
+    """
+
+    def __init__(self, allowed: Iterable[str] = ()) -> None:
+        self.allowed = [ipaddress.ip_network(text, strict=False) for text in allowed]
+
+    @staticmethod
+    def special(ip: str) -> str | None:
+        """Why an address isn't publicly routable, or None if it is."""
+        address = ipaddress.ip_address(ip)
+        if address.is_global:
+            return None
+        for network, reason in SPECIAL_RANGES:
+            if address.version == network.version and address in network:
+                return reason
+        return "special-purpose"
+
+    def is_allowed(self, ip: str) -> bool:
+        address = ipaddress.ip_address(ip)
+        return any(
+            address.version == network.version and address in network
+            for network in self.allowed
+        )
+
+    def skip_reason(self, ip: str) -> str | None:
+        reason = self.special(ip)
+        if reason is None or self.is_allowed(ip):
+            return None
+        return f"not public: {reason}"
+
+
+def parse_allowed_ranges(items: Iterable[str]) -> list[str]:
+    ranges = []
+    for item in items:
+        if item.lower() == "all":
+            ranges += ["0.0.0.0/0", "::/0"]
+            continue
+        try:
+            ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise CheckError(f"--allow-range {item!r}: {exc}") from exc
+        ranges.append(item)
+    return ranges
 
 
 def has_ipv6_route() -> bool:
@@ -464,6 +549,9 @@ class Observations:
     queries_sent: int = 0
     ns_domains: bool = False
     full_path: bool = False
+    policy: AddressPolicy = field(default_factory=AddressPolicy)
+    #: Filled in by analyse(): each fully checked zone's distinct NS sets.
+    ns_views: dict[Name, list[NsView]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1020,6 +1108,7 @@ class Collector:
             now=self.now,
             full_path=full_path,
             ns_domains=ns_domains,
+            policy=self.prober.policy,
         )
         obs.walk = await self.walk(target)
         obs.root_source = self.root_source
@@ -1102,6 +1191,90 @@ def server_label(zone: ZoneData, ip: str) -> str:
 
 def servers_text(ips: Iterable[str]) -> str:
     return ", ".join(sorted(ips))
+
+
+@dataclass
+class NsView:
+    """One distinct NS set a resolver might use for a zone, and its servers.
+
+    A resolver that keeps the parent's delegation uses different servers from
+    one that replaces it with the zone's own NS set, so when the sets differ,
+    each one is reported on separately.
+    """
+
+    label: str  # such as "the parent's NS set"
+    names: frozenset[Name]
+    ips: set[str]
+    chain: Chain | None = None
+
+
+def ns_views(zone: ZoneData) -> list[NsView]:
+    """The zone's distinct NS sets, or none if every source agrees."""
+    referrals = [a for a in zone.parent_answers.values() if a.kind == "referral"]
+    parent_sets = _group_by(
+        ((a.ip, a) for a in referrals), lambda a: frozenset(a.ns)
+    )
+    parent_order = sorted(parent_sets, key=lambda s: (-len(parent_sets[s]), sorted(s)))
+    child_variants, _ = group_variants(apex_probes(zone, zone.name, NS), zone.name, NS)
+    child_sets = [
+        (v.label, frozenset(rd.target for rd in v.rdatas)) for v in child_variants if v.rrset
+    ]
+
+    roles: dict[frozenset, list[str]] = {}
+    for index, names in enumerate(parent_order, 1):
+        suffix = f" {index}" if len(parent_order) > 1 else ""
+        roles.setdefault(names, []).append(f"the parent's NS set{suffix}")
+    for label, names in child_sets:
+        suffix = f" {label}" if len(child_sets) > 1 else ""
+        roles.setdefault(names, []).append(f"the zone's NS set{suffix}")
+    if len(roles) < 2:
+        return []
+
+    views = []
+    for names, labels in roles.items():
+        label = labels[0] + (f" (also {' and '.join(labels[1:])})" if labels[1:] else "")
+        ips = {ip for ip, info in zone.addresses.items() if info.names & names}
+        views.append(NsView(label, names, ips))
+    return views
+
+
+def restrict(zone: ZoneData, ips: Iterable[str]) -> ZoneData:
+    """A view of the zone that only includes some of its addresses."""
+    keep = set(ips)
+    return dataclasses.replace(
+        zone, addresses={ip: info for ip, info in zone.addresses.items() if ip in keep}
+    )
+
+
+def view_tag(views: list[NsView], ips: Iterable[str]) -> str:
+    """Which NS sets a group of servers belongs to, for labelling answers."""
+    if not views:
+        return ""
+    wanted = {ip.split("/")[0] for ip in ips}
+    labels = [view.label.split(" (also")[0] for view in views if view.ips & wanted]
+    return f" ({'; '.join(labels)})" if labels else ""
+
+
+def listed_by(zone: ZoneData, ip: str) -> str:
+    names = zone.addresses[ip].names
+    roles = []
+    if names & zone.parent_ns:
+        roles.append("parent")
+    if names & zone.child_ns:
+        roles.append("zone")
+    return ",".join(roles) or "-"
+
+
+def views_differ(views: list[NsView], states_by_ip: dict[str, set]) -> bool:
+    """Whether the NS sets' servers, taken as groups, gave different answers."""
+    per_view = []
+    for view in views:
+        states: set = set()
+        for ip in view.ips:
+            states |= states_by_ip.get(ip, set())
+        if states:
+            per_view.append(frozenset(states))
+    return len(set(per_view)) > 1
 
 
 def format_time(value: int) -> str:
@@ -1992,6 +2165,7 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
             f"Parent servers answer authoritatively but aren't in the zone's NS set: {servers_text(outside)}",
         )
     if not referrals:
+        _analyse_views(zone, obs, add)
         return lines
 
     # Parent NS against child NS, in both directions.
@@ -2019,6 +2193,7 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
                 add(Severity.FAIL, f"NS in the zone but not the parent: {join_names(only_child)}")
     if matched and child_sets:
         add(Severity.OK, "Parent and zone NS sets match.")
+    _analyse_views(zone, obs, add)
 
     ttls = {a.ns_ttl for a in referrals.values() if a.ns_ttl is not None}
     if zone.child_ns_ttl is not None and ttls and ttls != {zone.child_ns_ttl}:
@@ -2029,6 +2204,103 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
 
     _analyse_glue(zone, parent, referrals, add)
     return lines
+
+
+@dataclass
+class ViewStats:
+    addresses: int
+    working: int
+    not_queried: int
+    no_address: list[Name]
+    serials: set[int]
+
+
+def view_stats(zone: ZoneData, view: NsView, obs: Observations) -> ViewStats:
+    working = not_queried = 0
+    serials: set[int] = set()
+    for ip in view.ips:
+        probes = [zone.probes.get((ip, proto, zone.name, SOA)) for proto in ("udp", "tcp")]
+        probes = [p for p in probes if p is not None]
+        if obs.policy.skip_reason(ip) is not None:
+            not_queried += 1
+            continue
+        good = [p for p in probes if p.status != "skipped" and _transport_fault(p) is None]
+        working += bool(good)
+        for probe in good:
+            rrset = probe.rrset(zone.name, SOA)
+            if rrset is not None:
+                serials.add(rrset[0].serial)
+    with_address = zone.names_with_addresses()
+    return ViewStats(
+        len(view.ips),
+        working,
+        not_queried,
+        sorted(name for name in view.names if name not in with_address),
+        serials,
+    )
+
+
+def _analyse_views(zone: ZoneData, obs: Observations, add) -> None:
+    """When the NS sets differ, say how each one fares on its own."""
+    views = obs.ns_views.get(zone.name, [])
+    if not views:
+        return
+    add(
+        None,
+        "The NS sets differ, so the servers a resolver uses depend on whether it keeps "
+        "the parent's set or replaces it with the zone's. Each set on its own:",
+    )
+    stats = {view.label: view_stats(zone, view, obs) for view in views}
+    for view in views:
+        info = stats[view.label]
+        add(None, f"  {view.label[0].upper()}{view.label[1:]}: {join_names(view.names)}")
+        parts = [f"{info.working} of {info.addresses} address(es) answer authoritatively"]
+        if info.not_queried:
+            parts[0] += f" ({info.not_queried} not publicly routable, so not queried)"
+        if info.no_address:
+            parts.append(f"no address for {join_names(info.no_address)}")
+        if len(info.serials) == 1:
+            parts.append(f"SOA serial {next(iter(info.serials))}")
+        elif info.serials:
+            parts.append("SOA serials " + ", ".join(str(s) for s in sorted(info.serials)))
+        if view.chain is not None:
+            parts.append(f"DNSSEC {view.chain.verdict()}")
+        add(None, "    " + "; ".join(parts) + ".")
+    if any(info.working for info in stats.values()):
+        for view in views:
+            info = stats[view.label]
+            if info.working:
+                continue
+            why = "none of its servers answer authoritatively"
+            if not info.addresses:
+                why = "none of its nameservers has an address"
+            elif info.not_queried == info.addresses:
+                why = "none of its addresses is publicly routable"
+            add(Severity.FAIL, f"Resolvers that use {view.label} can't reach the zone: {why}.")
+    serial_sets = {frozenset(info.serials) for info in stats.values() if info.serials}
+    if len(serial_sets) > 1:
+        add(
+            Severity.WARN,
+            "The NS sets serve different versions of the zone: "
+            + "; ".join(
+                f"{view.label} has {', '.join(str(s) for s in sorted(stats[view.label].serials))}"
+                for view in views
+                if stats[view.label].serials
+            )
+            + ".",
+        )
+    states = {view.chain.state for view in views if view.chain is not None and view.chain.key_variants}
+    if len(states) > 1:
+        add(
+            Severity.FAIL,
+            "The DNSSEC result depends on which NS set a resolver uses: "
+            + "; ".join(
+                f"{view.chain.state} via {view.label}"
+                for view in views
+                if view.chain is not None and view.chain.key_variants
+            )
+            + ".",
+        )
 
 
 def _analyse_ns_names(zone: ZoneData, add) -> None:
@@ -2152,20 +2424,46 @@ def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
     skipped = 0
     tested = 0
     server_lines: list[tuple[Severity, str]] = []
+    address_lines: list[tuple[Severity, str]] = []
     fault_kinds: set[str] = set()
+    not_queried = 0
     for ip in sorted(zone.addresses, key=lambda i: (join_names(zone.addresses[i].names), i)):
         info = zone.addresses[ip]
         udp = zone.probes.get((ip, "udp", zone.name, SOA))
         tcp = zone.probes.get((ip, "tcp", zone.name, SOA))
+        special = obs.policy.special(ip)
+        skipped_here = special is not None and not obs.policy.is_allowed(ip)
         rows.append(
             (
                 join_names(info.names),
                 ip,
+                listed_by(zone, ip),
                 ",".join(sorted(info.sources)),
-                udp.outcome() if udp else "not tested",
-                tcp.outcome() if tcp else "not tested",
+                "not queried" if skipped_here else udp.outcome() if udp else "not tested",
+                "not queried" if skipped_here else tcp.outcome() if tcp else "not tested",
             )
         )
+        if special is not None:
+            if skipped_here:
+                not_queried += 1
+                fault_kinds.add("addresses not publicly routable")
+                address_lines.append(
+                    (
+                        Severity.FAIL,
+                        f"{server_label(zone, ip)} is a {special} address, which isn't "
+                        "publicly routable, so it wasn't queried.",
+                    )
+                )
+            else:
+                address_lines.append(
+                    (
+                        Severity.NOTE,
+                        f"{server_label(zone, ip)} is a {special} address, which isn't "
+                        "publicly routable. It was queried because --allow-range covers it.",
+                    )
+                )
+            if skipped_here:
+                continue
         working = 0
         results: dict[tuple[Severity, str], list[str]] = {}
         for probe in (udp, tcp):
@@ -2190,15 +2488,22 @@ def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
                 (severity, f"{server_label(zone, ip)} over {' and '.join(protos)}: {text}.")
             )
         good_addresses += working > 0
+    # An unroutable address is its own fault, whatever else happens.
+    for severity, text in address_lines:
+        add(severity, text)
     # If nothing works, that is one fault: the table below shows each server's result.
     for severity, text in server_lines:
         if good_addresses or severity != Severity.FAIL:
             add(severity, text)
     for name in sorted(zone.ns_names - zone.names_with_addresses()):
-        rows.append((str(name), "no address", "-", "-", "-"))
+        role = ",".join(
+            r for r, names in (("parent", zone.parent_ns), ("zone", zone.child_ns)) if name in names
+        )
+        rows.append((str(name), "no address", role or "-", "-", "-", "-"))
     rows.sort(key=lambda row: (row[0], row[1]))
 
-    widths = [max(len(str(row[i])) for row in rows + [TABLE_HEADER]) for i in range(5)]
+    columns = len(TABLE_HEADER)
+    widths = [max(len(str(row[i])) for row in rows + [TABLE_HEADER]) for i in range(columns)]
     for row in [TABLE_HEADER] + rows:
         add(None, "  ".join(str(cell).ljust(width) for cell, width in zip(row, widths)).rstrip())
 
@@ -2217,7 +2522,7 @@ def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
 
     if not zone.addresses:
         add(Severity.FAIL, "No nameserver address is known, so the zone is unreachable.")
-    elif tested and not good_addresses:
+    elif (tested or not_queried) and not good_addresses:
         why = ", ".join(sorted(fault_kinds))
         add(Severity.FAIL, f"No nameserver gave an authoritative answer, so the zone is unreachable: {why}.")
     elif not [line for line in lines if line.severity == Severity.FAIL]:
@@ -2237,7 +2542,7 @@ def _transport_fault(probe: Probe) -> str | None:
     return None
 
 
-TABLE_HEADER = ("NS", "ADDRESS", "SOURCE", "UDP", "TCP")
+TABLE_HEADER = ("NS", "ADDRESS", "LISTED BY", "SOURCE", "UDP", "TCP")
 
 
 def _soa_fields(rd) -> tuple:
@@ -2276,8 +2581,9 @@ def analyse_serials(zone: ZoneData, obs: Observations) -> list[Line]:
         spread = max(serials) - min(serials)
         # DNS is loosely coherent, so servers can legitimately be a version apart.
         add(Severity.WARN, f"SOA serials differ across servers (spread {spread}):")
+        views = obs.ns_views.get(zone.name, [])
         for serial, where in sorted(serials.items()):
-            add(None, f"    {serial}: {servers_text(where)}")
+            add(None, f"    {serial}: {servers_text(where)}{view_tag(views, where)}")
     if len(fields) > 1:
         add(Severity.WARN, "Other SOA fields differ across servers:")
         for values, where in fields.items():
@@ -2323,6 +2629,7 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
     compared = 0
     consistent = 0
     varying_sigs = 0
+    views = obs.ns_views.get(zone.name, [])
     for name, rdtype in questions:
         type_text = dns.rdatatype.to_text(rdtype)
         states: dict[tuple, tuple[set[str], Probe]] = {}
@@ -2355,9 +2662,18 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
             continue  # section C reports the SOA
         if len(states) > 1:
             severity = Severity.FAIL if rdtype in STRICT_CONSISTENCY_TYPES else Severity.WARN
-            add(severity, f"{title} differs across servers:")
+            states_by_ip = {ip: set(per_proto.values()) for ip, per_proto in by_ip.items()}
+            if views_differ(views, states_by_ip):
+                # Which answer a resolver gets depends on the NS set it follows.
+                add(severity, f"{title} differs between NS sets:")
+            else:
+                add(severity, f"{title} differs across servers:")
             for state, (where, probe) in states.items():
-                add(None, f"    {_state_text(state, probe, name, rdtype)}  [{servers_text(where)}]")
+                add(
+                    None,
+                    f"    {_state_text(state, probe, name, rdtype)}  [{servers_text(where)}]"
+                    f"{view_tag(views, where)}",
+                )
         else:
             consistent += 1
             if next(iter(states))[0] == "data":
@@ -2587,7 +2903,11 @@ def chain_lines(chain: Chain, chains: dict[Name, Chain], obs: Observations) -> l
                 parts.append(
                     f"DS set {ds_set.label} [parent: {len(ds_set.servers)}/{chain.ds_server_count}]"
                 )
-            parts.append(f"DNSKEY set {keys.label} [auth: {len(keys.servers)}/{chain.key_server_count}]")
+            views = obs.ns_views.get(chain.zone, [])
+            parts.append(
+                f"DNSKEY set {keys.label} [auth: {len(keys.servers)}/{chain.key_server_count}]"
+                f"{view_tag(views, keys.servers)}"
+            )
             add(None, "  " + "   ".join(parts))
             if not chain.anchors:
                 lines.append(
@@ -2630,6 +2950,10 @@ def chain_lines(chain: Chain, chains: dict[Name, Chain], obs: Observations) -> l
             in_summary=not chain.reasons and not chain.dead_entries,
         )
     )
+    # Section A reports a difference between the sets; these say what each gives.
+    for view in obs.ns_views.get(chain.zone, []):
+        if view.chain is not None:
+            add(None, f"    via {view.label}: {view.chain.verdict()}")
     if chain.inherited_from is None:
         for reason in chain.reasons:
             state = "BOGUS" if chain.own_state in ("BOGUS", "PARTIAL") else chain.own_state
@@ -2944,6 +3268,18 @@ def analyse(
         return report
 
     report.chains = build_chains(obs, anchors, progress)
+    for name in obs.full_zones:
+        zone = obs.zones[name]
+        views = ns_views(zone)
+        chain = report.chains[name]
+        parent_zone = obs.zones.get(zone.parent) if zone.parent is not None else None
+        for view in views:
+            # The same checks, as a resolver following only this NS set would see them.
+            view.chain = build_chain(
+                restrict(zone, view.ips), chain.parent, parent_zone, anchors, obs.now
+            )
+        if views:
+            obs.ns_views[name] = views
     for name in obs.full_zones:
         progress(f"Analysing {name}")
         zone = obs.zones[name]
@@ -3337,6 +3673,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ns-domains", action="store_true", help="run the full checks on the zones hosting the domain's nameservers")
     parser.add_argument("--root-resolver", metavar="IP", help="use this recursive resolver only to locate the root servers (default: built-in hints)")
     parser.add_argument("--trust-anchor", metavar="FILE", help="override the built-in root trust anchors")
+    parser.add_argument(
+        "--allow-range",
+        action="append",
+        default=[],
+        metavar="CIDR",
+        help="query nameserver addresses in this range even though it isn't publicly "
+        "routable (repeatable; 'all' allows every range). By default loopback, private, "
+        "link-local, documentation and other special-purpose addresses are skipped",
+    )
     family = parser.add_mutually_exclusive_group()
     family.add_argument("-4", dest="only_v4", action="store_true", help="only test IPv4")
     family.add_argument("-6", dest="only_v6", action="store_true", help="only test IPv6")
@@ -3424,6 +3769,7 @@ async def run(args: argparse.Namespace) -> int:
         retries=args.retries,
         jobs=args.jobs,
         disabled_families=disabled,
+        policy=AddressPolicy(parse_allowed_ranges(args.allow_range)),
     )
     progress = Progress(prober)
     collector = Collector(prober, root_resolver=args.root_resolver, progress=progress.set)

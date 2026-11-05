@@ -92,7 +92,16 @@ This one is Python, and needs dnspython in a virtual environment:
 
 * **Delegation:** the parent's NS set and glue against the zone's own data. If the parent's servers
   answer authoritatively for the domain, this can't be observed, and the output says so.
-* **Reachability:** every nameserver on every address, over UDP and TCP.
+* **Each NS set separately:** when the parent's NS set and the zone's own NS set differ, a resolver
+  that keeps the parent's set talks to different servers from one that replaces it with the zone's.
+  Each set then gets its own summary: how many of its addresses answer, which SOA serial they serve
+  and the DNSSEC result through those servers alone. It's a failure if one set can't reach the zone
+  or gets a different DNSSEC result, and a warning if the sets serve different versions. Answers
+  in later sections are labelled with the set their servers belong to.
+* **Reachability:** every nameserver on every address, over UDP and TCP. The table's `LISTED BY`
+  column says whether the parent, the zone or both list that nameserver. Addresses that aren't
+  publicly routable, such as loopback, RFC 1918, link-local and documentation ranges, are reported
+  as failures and not queried, because querying them would test the local network, not the zone.
 * **Zone version:** the SOA serial on every server.
 * **RRset consistency:** SOA, NS, DNSKEY, CDS, CDNSKEY, NSEC3PARAM, A, AAAA, MX, TXT, CAA and HTTPS
   at the apex, the addresses of in-domain nameservers, and anything added with `--check`.
@@ -116,6 +125,9 @@ its own faults separate from the inherited one.
     --root-resolver IP  use this recursive resolver only to locate the root servers, e.g. 9.9.9.9
                         (default: built-in root hints)
     --trust-anchor F    override the built-in root trust anchors
+    --allow-range CIDR  query nameserver addresses in this range even though it isn't publicly
+                        routable (repeatable; 'all' allows every range). Such addresses are
+                        then a NOTE rather than a FAIL
     -4 / -6             only test that address family
     --timeout N         per-attempt timeout in seconds (default 3)
     --retries N         UDP attempts before calling a server unreachable (default 2)

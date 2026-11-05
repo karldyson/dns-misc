@@ -152,6 +152,8 @@ class World:
         self.requests: list = []
         self.hook = None
         self.next_ip = 1
+        # The fake network uses private ranges, which are skipped by default.
+        self.policy = cd.AddressPolicy(["10.0.0.0/8", "fd00::/8"])
         self.root = self.add_root()
         monkeypatch.setattr(cd, "ROOT_HINTS", {"ns.root.": ("10.0.0.1",)})
         self.add_zone("com.", ns={"ns.com.": None})
@@ -397,7 +399,7 @@ class World:
         max_paths: int = 1000,
     ) -> "Result":
         async def go():
-            prober = cd.Prober(self, retries=1)
+            prober = cd.Prober(self, retries=1, policy=self.policy)
             collector = cd.Collector(prober, root_resolver=root_resolver, now=NOW)
             return await collector.run(
                 N(target), full_path=full_path, ns_domains=ns_domains, extra_checks=checks
@@ -1972,7 +1974,9 @@ def test_every_stage_reports_progress(provider_world):
 
     async def go():
         collector = cd.Collector(
-            cd.Prober(provider_world, retries=1), now=NOW, progress=stages.append
+            cd.Prober(provider_world, retries=1, policy=provider_world.policy),
+            now=NOW,
+            progress=stages.append,
         )
         return await collector.run(N("example.com."), ns_domains=True)
 
@@ -2009,3 +2013,189 @@ def test_usage_errors_exit_3(capsys):
 def test_check_names_are_relative_to_the_domain():
     checks = cd.parse_extra_checks(["www/A", "other.example./TXT"], OWNER)
     assert checks == [(N("www.example.com."), T.A), (N("other.example."), T.TXT)]
+
+
+# ---------------------------------------------------------------------------
+# Addresses that aren't publicly routable
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "ip, reason",
+    [
+        ("127.0.0.1", "loopback"),
+        ("10.1.2.3", "private (RFC 1918)"),
+        ("172.20.0.1", "private (RFC 1918)"),
+        ("192.168.1.1", "private (RFC 1918)"),
+        ("100.64.0.1", "shared address space (RFC 6598)"),
+        ("169.254.1.1", "link-local"),
+        ("192.0.2.53", "documentation (RFC 5737)"),
+        ("198.51.100.1", "documentation (RFC 5737)"),
+        ("203.0.113.1", "documentation (RFC 5737)"),
+        ("240.0.0.1", "reserved (RFC 1112)"),
+        ("::1", "loopback"),
+        ("fd12::1", "unique local (RFC 4193)"),
+        ("fe80::1", "link-local"),
+        ("2001:db8::53", "documentation (RFC 3849)"),
+        ("3fff::53", "documentation (RFC 9637)"),
+        ("192.0.0.170", "special-purpose"),
+    ],
+)
+def test_special_addresses_are_named(ip, reason):
+    assert cd.AddressPolicy.special(ip) == reason
+
+
+@pytest.mark.parametrize("ip", ["198.41.0.4", "2001:503:ba3e::2:30", "2001:4:112::1", "192.31.196.1"])
+def test_public_addresses_are_not_special(ip):
+    # AS112 (2001:4:112::/48, 192.31.196.0/24) is special-purpose but globally reachable.
+    assert cd.AddressPolicy.special(ip) is None
+
+
+def test_allowed_ranges_override_the_skip():
+    policy = cd.AddressPolicy(cd.parse_allowed_ranges(["127.0.0.0/8"]))
+    assert policy.skip_reason("127.0.0.1") is None
+    assert policy.skip_reason("10.0.0.1") == "not public: private (RFC 1918)"
+    everything = cd.AddressPolicy(cd.parse_allowed_ranges(["all"]))
+    assert everything.skip_reason("10.0.0.1") is None
+    assert everything.skip_reason("fe80::1") is None
+    with pytest.raises(cd.CheckError):
+        cd.parse_allowed_ranges(["not-a-range"])
+
+
+def loopback_world(world):
+    world.add_zone("example.com.", ns={"ns1.example.com.": None, "ns2.example.com.": "127.0.0.1"})
+    return world
+
+
+def test_loopback_nameserver_is_not_queried_by_default(world):
+    result = loopback_world(world).run("example.com.")
+    assert not any(ip == "127.0.0.1" for ip, _, _ in world.requests)
+    assert (
+        "ns2.example.com. (127.0.0.1) is a loopback address, which isn't publicly routable, "
+        "so it wasn't queried." in result.fails()
+    )
+    row = next(
+        line for line in result.text.splitlines() if "127.0.0.1" in line and not line.startswith("FAIL")
+    )
+    assert row.count("not queried") == 2
+    # The other server still answers, so the zone isn't called unreachable.
+    assert "unreachable" not in result.fails()
+
+
+def test_nothing_publicly_routable_is_unreachable(world):
+    world.add_zone("example.com.", ns={"ns1.example.com.": "127.0.0.1"})
+    result = world.run("example.com.")
+    assert "the zone is unreachable: addresses not publicly routable" in result.fails()
+
+
+def test_allowed_range_is_queried_with_a_note(world):
+    loopback_world(world)
+    world.policy = cd.AddressPolicy(["10.0.0.0/8", "127.0.0.0/8"])
+    result = world.run("example.com.")
+    assert any(ip == "127.0.0.1" for ip, _, _ in world.requests)
+    notes = "\n".join(line.text for line in result.lines(cd.Severity.NOTE))
+    assert "queried because --allow-range covers it" in notes
+    assert "isn't publicly routable, so it wasn't queried" not in result.fails()
+
+
+def test_allow_range_is_a_command_line_option():
+    args = cd.parse_args(["--allow-range", "127.0.0.0/8", "--allow-range", "all", "example.com"])
+    assert args.allow_range == ["127.0.0.0/8", "all"]
+
+
+# ---------------------------------------------------------------------------
+# Parent and zone NS sets that differ
+# ---------------------------------------------------------------------------
+
+
+def split_world(world, serve=True):
+    """example.com. delegated to ns1/ns2, while the zone itself lists ns3/ns4.
+
+    With serve, ns3/ns4 hold their own copy of the zone, so the two sets can be
+    made to answer differently; otherwise their addresses don't answer.
+    """
+    zone = world.add_zone("example.com.")
+    ips = [world.allocate(), world.allocate()]
+    zone.set("ns3.example.com.", T.A, ips[0])
+    zone.set("ns4.example.com.", T.A, ips[1])
+    zone.set("example.com.", T.NS, "ns3.example.com.", "ns4.example.com.")
+    clone = None
+    if serve:
+        clone = copy.copy(zone)
+        clone.records = dict(zone.records)
+        clone.sigs = dict(zone.sigs)
+        for ip in ips:
+            world.servers[ip] = [clone]
+    return zone, clone, ips
+
+
+def test_matching_ns_sets_have_no_per_set_report(healthy):
+    result = healthy.run("example.com.")
+    assert "Each set on its own" not in result.text
+    assert not result.obs.ns_views
+    row = next(line for line in result.text.splitlines() if line.strip().startswith("ns1.example.com."))
+    assert "parent,zone" in row
+
+
+def test_each_ns_set_is_summarised_when_they_differ(world):
+    _, _, ips = split_world(world)
+    result = world.run("example.com.")
+    assert "Each set on its own:" in result.text
+    assert "The parent's NS set: ns1.example.com., ns2.example.com." in result.text
+    assert "The zone's NS set: ns3.example.com., ns4.example.com." in result.text
+    assert result.text.count("2 of 2 address(es) answer authoritatively; SOA serial 100") == 2
+    assert "Resolvers that use" not in result.fails()
+    for ip in ips:
+        row = next(line for line in result.text.splitlines() if ip in line and "NOERROR" in line)
+        assert " zone " in row
+    # Same keys on both sets: the DNSKEY set is labelled with both.
+    assert "(the parent's NS set; the zone's NS set)" in result.text
+    assert "via the parent's NS set: SECURE" in result.text
+    assert "via the zone's NS set: SECURE" in result.text
+
+
+def test_ns_set_whose_servers_do_not_answer_fails(world):
+    split_world(world, serve=False)
+    result = world.run("example.com.")
+    assert (
+        "Resolvers that use the zone's NS set can't reach the zone: "
+        "none of its servers answer authoritatively." in result.fails()
+    )
+    assert "0 of 2 address(es) answer authoritatively" in result.text
+
+
+def test_ns_sets_serving_different_data_are_told_apart(world):
+    _, clone, _ = split_world(world)
+    clone.set("example.com.", T.SOA, "ns1.example.com. hostmaster.example.com. 200 2 3 4 5")
+    clone.set("example.com.", T.TXT, '"zone set"')
+    world.zones[N("example.com.")].set("example.com.", T.TXT, '"parent set"')
+    result = world.run("example.com.")
+    assert (
+        "The NS sets serve different versions of the zone: the parent's NS set has 100; "
+        "the zone's NS set has 200." in result.warns()
+    )
+    assert "example.com. TXT differs between NS sets:" in result.warns()
+    assert re.search(r'"parent set".*\(the parent\'s NS set\)', result.text)
+    assert re.search(r'"zone set".*\(the zone\'s NS set\)', result.text)
+    assert re.search(r"200: .*\(the zone's NS set\)", result.text)
+
+
+def test_dnssec_result_that_depends_on_the_ns_set_fails(world):
+    _, clone, _ = split_world(world)
+    clone.corrupt_sig(N("example.com."), T.DNSKEY)
+    result = world.run("example.com.")
+    assert (
+        "The DNSSEC result depends on which NS set a resolver uses: "
+        "SECURE via the parent's NS set; BOGUS via the zone's NS set." in result.fails()
+    )
+    assert "via the zone's NS set: BOGUS" in result.text
+
+
+def test_differing_ns_answers_from_the_zone_are_separate_sets(healthy):
+    ip = healthy.ips_of("example.com.")[1]
+    clone = healthy.copy_for(ip, healthy.zones[N("example.com.")])
+    clone.set("ns3.example.com.", T.A, ip)
+    clone.set("example.com.", T.NS, "ns1.example.com.", "ns2.example.com.", "ns3.example.com.")
+    result = healthy.run("example.com.")
+    labels = [view.label for view in result.obs.ns_views[N("example.com.")]]
+    assert labels == ["the parent's NS set (also the zone's NS set A)", "the zone's NS set B"]
