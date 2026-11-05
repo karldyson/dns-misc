@@ -230,7 +230,7 @@ class Probe:
         text = dns.rcode.to_text(self.rcode)
         if self.rtt is not None:
             text += f" {self.rtt * 1000:.0f}ms"
-        if not self.aa:
+        if not self.aa and self.rcode == dns.rcode.NOERROR:
             text += " not-aa"
         if self.tc:
             text += " TC"
@@ -1040,8 +1040,9 @@ class Collector:
                     full.setdefault(zone.parent)
                 if ns_domains:
                     for lookup in zone.hosts.values():
-                        if lookup.zone is not None and lookup.zone in self.zones:
-                            full.setdefault(lookup.zone)
+                        hosting = ns_hosting_zone(lookup)
+                        if hosting is not None and hosting in self.zones:
+                            full.setdefault(hosting)
             if self._snapshot(set(full)) == before:
                 break
 
@@ -1063,6 +1064,19 @@ class Collector:
 # ---------------------------------------------------------------------------
 # Small helpers shared by the analysers
 # ---------------------------------------------------------------------------
+
+
+def ns_hosting_zone(lookup: HostLookup) -> Name | None:
+    """The zone a nameserver depends on. A name that doesn't exist isn't hosted."""
+    return None if lookup.status == "nxdomain" else lookup.zone
+
+
+def zone_answered(zone: ZoneData) -> bool:
+    """Whether any of the zone's servers gave any authoritative answer."""
+    return any(probe.answered and probe.aa for probe in zone.probes.values())
+
+
+NOT_CHECKED = "Not checked: no server gave an authoritative answer."
 
 
 def join_names(names: Iterable[Name]) -> str:
@@ -1585,6 +1599,9 @@ class Chain:
             return "INCONSISTENT (secure on some paths, insecure on others)"
         if self.state == "INSECURE" and any(v.rrset is not None for v in self.key_variants):
             return "INSECURE (signed, but no DS: an island)"
+        if self.state == "INSECURE" and not self.key_variants:
+            source = "proven by the parent" if self.signed_parent else "in the parent"
+            return f"INSECURE (no DS {source}; the zone's own signing couldn't be checked)"
         return self.state
 
 
@@ -1709,8 +1726,14 @@ def build_chain(
     chain.own_state = combine_states(states)
     chain.reasons = list(dict.fromkeys(reasons))
     if not chain.key_variants:
-        chain.own_state = "UNKNOWN"
-        chain.reasons = ["no server returned a usable DNSKEY answer"]
+        if parent is not None and ds_sets and all(v.rrset is None for v in ds_sets):
+            # No DS settles it for validators, whether or not the zone answers.
+            outcomes = [_apply_ds_authentication(chain, v, "INSECURE", []) for v in ds_sets]
+            chain.own_state = combine_states(state for state, _ in outcomes)
+            chain.reasons = list(dict.fromkeys(r for _, why in outcomes for r in why))
+        else:
+            chain.own_state = "UNKNOWN"
+            chain.reasons = ["no server returned a usable DNSKEY answer"]
     elif parent is not None and not chain.ds_variants:
         chain.own_state = "UNKNOWN"
         chain.reasons = ["no parent server returned a usable DS answer"]
@@ -1919,36 +1942,26 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
     def add(severity: Severity | None, text: str, detail: bool = False) -> None:
         lines.append(Line(severity, text, zone.name, "A. Delegation", detail))
 
-    for name, status in sorted(zone.unresolved.items()):
-        if status == "cycle":
-            add(
-                Severity.FAIL,
-                f"NS {name} can only be resolved through itself: no glue breaks "
-                "this dependency cycle.",
-            )
-        else:
-            add(Severity.FAIL, f"NS {name} has no address ({status}).")
-    for name, lookup in sorted(zone.hosts.items()):
-        if lookup.cname is not None:
-            add(Severity.FAIL, f"NS {name} is a CNAME to {lookup.cname} (RFC 2181 forbids this).")
-        if lookup.status in ("nxdomain", "nodata") and name not in zone.unresolved:
-            add(
-                Severity.WARN,
-                f"NS {name} has glue but its own zone says {lookup.status.upper()}.",
-            )
-
-    if zone.parent is None:
-        add(Severity.NOTE, "The root has no parent, so the parent checks don't apply.")
-        return lines
-
     answers = zone.parent_answers
     referrals = {ip: a for ip, a in answers.items() if a.kind == "referral"}
     auths = {ip: a for ip, a in answers.items() if a.kind == "auth"}
     nocut = {ip: a for ip, a in answers.items() if a.kind in ("nodata", "nxdomain")}
     errors = {ip: a for ip, a in answers.items() if a.kind == "error"}
-    parent = obs.zones[zone.parent]
 
-    add(None, f"Parent zone: {zone.parent}")
+    # Parent NS, always shown: it's what everything below is judged against.
+    ns_sets = _group_by(referrals.items(), lambda a: frozenset(a.ns))
+    if zone.parent is not None:
+        add(None, f"Parent zone: {zone.parent}")
+    if len(ns_sets) == 1:
+        add(None, f"Parent lists: {join_names(next(iter(ns_sets)))}")
+
+    _analyse_ns_names(zone, add)
+
+    if zone.parent is None:
+        add(Severity.NOTE, "The root has no parent, so the parent checks don't apply.")
+        return lines
+
+    parent = obs.zones[zone.parent]
     if errors:
         for detail, ips in _group_by(errors.items(), lambda a: a.detail).items():
             add(Severity.WARN, f"Parent servers gave no delegation answer ({detail}): {servers_text(ips)}")
@@ -1982,7 +1995,6 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
         return lines
 
     # Parent NS against child NS, in both directions.
-    ns_sets = _group_by(referrals.items(), lambda a: frozenset(a.ns))
     if len(ns_sets) > 1:
         add(Severity.FAIL, "Parent servers return different NS sets:")
         for names, ips in ns_sets.items():
@@ -1991,7 +2003,10 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
     child_variants, _ = group_variants(apex_probes(zone, zone.name, NS), zone.name, NS)
     child_sets = [frozenset(rd.target for rd in v.rdatas) for v in child_variants if v.rrset]
     if not child_sets:
-        add(Severity.FAIL, "No server gave an authoritative NS answer to compare with the parent.")
+        if zone_answered(zone):
+            add(Severity.FAIL, "No server gave an authoritative NS answer to compare with the parent.")
+        else:
+            add(Severity.NOTE, "Couldn't compare with the zone's own NS set: no server answered.")
     matched = True
     for parent_set in ns_sets:
         for child_set in child_sets:
@@ -2003,7 +2018,7 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
                 matched = False
                 add(Severity.FAIL, f"NS in the zone but not the parent: {join_names(only_child)}")
     if matched and child_sets:
-        add(Severity.OK, f"Parent and zone NS sets match: {join_names(next(iter(ns_sets)))}")
+        add(Severity.OK, "Parent and zone NS sets match.")
 
     ttls = {a.ns_ttl for a in referrals.values() if a.ns_ttl is not None}
     if zone.child_ns_ttl is not None and ttls and ttls != {zone.child_ns_ttl}:
@@ -2014,6 +2029,39 @@ def analyse_delegation(zone: ZoneData, obs: Observations) -> list[Line]:
 
     _analyse_glue(zone, parent, referrals, add)
     return lines
+
+
+def _analyse_ns_names(zone: ZoneData, add) -> None:
+    """Report nameserver hostnames that can't work."""
+    for name, status in sorted(zone.unresolved.items()):
+        listed = []
+        if name in zone.parent_ns:
+            listed.append("the parent")
+        if name in zone.child_ns:
+            listed.append("the zone")
+        who = f"NS {name}, listed by {' and '.join(listed) or 'the zone'},"
+        lookup = zone.hosts.get(name)
+        source = f" from {lookup.zone}" if lookup is not None and lookup.zone is not None else ""
+        if status == "cycle":
+            add(
+                Severity.FAIL,
+                f"NS {name} can only be resolved through itself: no glue breaks "
+                "this dependency cycle.",
+            )
+        elif status == "nxdomain":
+            add(Severity.FAIL, f"{who} doesn't exist (NXDOMAIN{source}).")
+        elif status == "nodata":
+            add(Severity.FAIL, f"{who} exists but has no address records.")
+        else:
+            add(Severity.FAIL, f"{who} couldn't be resolved: its own zone's servers gave no answer.")
+    for name, lookup in sorted(zone.hosts.items()):
+        if lookup.cname is not None:
+            add(Severity.FAIL, f"NS {name} is a CNAME to {lookup.cname} (RFC 2181 forbids this).")
+        if lookup.status in ("nxdomain", "nodata") and name not in zone.unresolved:
+            add(
+                Severity.WARN,
+                f"NS {name} has glue but its own zone says {lookup.status.upper()}.",
+            )
 
 
 def _group_by(items, key_of) -> dict:
@@ -2051,6 +2099,7 @@ def _analyse_glue(zone: ZoneData, parent: ZoneData, referrals, add) -> None:
         add(Severity.WARN, f"Parent servers return {len(variants)} different sets of glue.")
 
     problems = 0
+    compared = 0
     glue: dict[Name, set[str]] = {}
     for answer in referrals.values():
         for name, ips in answer.glue.items():
@@ -2074,6 +2123,7 @@ def _analyse_glue(zone: ZoneData, parent: ZoneData, referrals, add) -> None:
         if auth is None:
             add(Severity.NOTE, f"Couldn't get {name}'s own addresses to compare with its glue.")
             continue
+        compared += len(glue[name])
         wrong, missing = glue[name] - auth, auth - glue[name]
         if wrong:
             problems += 1
@@ -2084,9 +2134,10 @@ def _analyse_glue(zone: ZoneData, parent: ZoneData, referrals, add) -> None:
         if missing:
             problems += 1
             add(Severity.WARN, f"Glue for {name} lacks authoritative addresses: {servers_text(missing)}")
-    if not problems:
-        count = sum(len(ips) for ips in glue.values())
-        add(Severity.OK, f"Glue is consistent ({count} address(es)).")
+    if not glue and not problems:
+        add(Severity.OK, "No glue given, and none is required.")
+    elif compared and not problems:
+        add(Severity.OK, f"Glue is consistent ({compared} address(es) compared).")
 
 
 def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
@@ -2096,13 +2147,12 @@ def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
     def add(severity: Severity | None, text: str, detail: bool = False) -> None:
         lines.append(Line(severity, text, zone.name, section, detail))
 
-    if not zone.addresses:
-        add(Severity.FAIL, "No nameserver address is known, so the zone is unreachable.")
-        return lines
-
     rows = []
     good_addresses = 0
     skipped = 0
+    tested = 0
+    server_lines: list[tuple[Severity, str]] = []
+    fault_kinds: set[str] = set()
     for ip in sorted(zone.addresses, key=lambda i: (join_names(zone.addresses[i].names), i)):
         info = zone.addresses[ip]
         udp = zone.probes.get((ip, "udp", zone.name, SOA))
@@ -2117,23 +2167,36 @@ def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
             )
         )
         working = 0
+        results: dict[tuple[Severity, str], list[str]] = {}
         for probe in (udp, tcp):
             if probe is None:
                 continue
-            label = f"{server_label(zone, ip)} over {probe.proto.upper()}"
             if probe.status == "skipped":
                 skipped += 1
-            elif not probe.answered:
-                add(Severity.FAIL, f"{label}: unreachable ({probe.outcome()}).")
-            elif probe.rcode != dns.rcode.NOERROR:
-                add(Severity.FAIL, f"{label}: refusing ({rcode_text(probe)}).")
-            elif not probe.aa:
-                add(Severity.FAIL, f"{label}: lame (answers, but not authoritatively).")
-            else:
-                working += 1
-                if probe.ra:
-                    add(Severity.INFO, f"{label}: offers recursion (RA=1).")
+                continue
+            tested += 1
+            fault = _transport_fault(probe)
+            if fault is not None:
+                results.setdefault((Severity.FAIL, fault), []).append(probe.proto.upper())
+                fault_kinds.add(fault)
+                continue
+            working += 1
+            if probe.ra:
+                results.setdefault((Severity.INFO, "offers recursion (RA=1)"), []).append(
+                    probe.proto.upper()
+                )
+        for (severity, text), protos in results.items():
+            server_lines.append(
+                (severity, f"{server_label(zone, ip)} over {' and '.join(protos)}: {text}.")
+            )
         good_addresses += working > 0
+    # If nothing works, that is one fault: the table below shows each server's result.
+    for severity, text in server_lines:
+        if good_addresses or severity != Severity.FAIL:
+            add(severity, text)
+    for name in sorted(zone.ns_names - zone.names_with_addresses()):
+        rows.append((str(name), "no address", "-", "-", "-"))
+    rows.sort(key=lambda row: (row[0], row[1]))
 
     widths = [max(len(str(row[i])) for row in rows + [TABLE_HEADER]) for i in range(5)]
     for row in [TABLE_HEADER] + rows:
@@ -2152,14 +2215,26 @@ def analyse_reachability(zone: ZoneData, obs: Observations) -> list[Line]:
                 f"over UDP and TCP fails ({tcp.outcome()}), so it can't be retrieved.",
             )
 
-    tested = len(rows) * 2 - skipped
-    if tested and not good_addresses:
-        add(Severity.FAIL, "No nameserver gave an authoritative answer: the zone is unreachable.")
+    if not zone.addresses:
+        add(Severity.FAIL, "No nameserver address is known, so the zone is unreachable.")
+    elif tested and not good_addresses:
+        why = ", ".join(sorted(fault_kinds))
+        add(Severity.FAIL, f"No nameserver gave an authoritative answer, so the zone is unreachable: {why}.")
     elif not [line for line in lines if line.severity == Severity.FAIL]:
         add(Severity.OK, f"All {tested} tested address and transport combinations answer authoritatively.")
     if skipped:
         add(Severity.NOTE, f"{skipped} address and transport combination(s) skipped.")
     return lines
+
+
+def _transport_fault(probe: Probe) -> str | None:
+    if not probe.answered:
+        return f"unreachable ({probe.outcome()})"
+    if probe.rcode != dns.rcode.NOERROR:
+        return f"refusing ({rcode_text(probe)})"
+    if not probe.aa:
+        return "lame (answers, but not authoritatively)"
+    return None
 
 
 TABLE_HEADER = ("NS", "ADDRESS", "SOURCE", "UDP", "TCP")
@@ -2189,7 +2264,10 @@ def analyse_serials(zone: ZoneData, obs: Observations) -> list[Line]:
         fields.setdefault(_soa_fields(rrset[0]), set()).add(f"{ip}/{proto}")
 
     if not serials:
-        add(Severity.FAIL, "No server returned an SOA record.")
+        if zone_answered(zone):
+            add(Severity.FAIL, "No server returned an SOA record.")
+        else:
+            add(Severity.NOTE, NOT_CHECKED)
         return lines
     if len(serials) == 1:
         serial, where = next(iter(serials.items()))
@@ -2242,6 +2320,7 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
     questions = sorted(
         {(name, rdtype) for _, _, name, rdtype in zone.probes}, key=lambda q: (q[0], int(q[1]))
     )
+    compared = 0
     consistent = 0
     varying_sigs = 0
     for name, rdtype in questions:
@@ -2268,6 +2347,9 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
                 sig_sets.setdefault(digest, set()).add(ip)
 
         title = f"{name} {type_text}"
+        if not states:
+            continue  # nothing authoritative to compare
+        compared += 1
         if rdtype == SOA and name == zone.name:
             consistent += 1
             continue  # section C reports the SOA
@@ -2278,7 +2360,7 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
                 add(None, f"    {_state_text(state, probe, name, rdtype)}  [{servers_text(where)}]")
         else:
             consistent += 1
-            if states and next(iter(states))[0] == "data":
+            if next(iter(states))[0] == "data":
                 add(Severity.OK, f"{title} consistent", detail=True)
         differing = sorted(
             ip
@@ -2288,8 +2370,13 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
         if differing:
             add(Severity.WARN, f"{title} differs between UDP and TCP on: {', '.join(differing)}")
         if len(ttls) > 1:
-            parts = ", ".join(str(t) for t in sorted(ttls))
-            add(Severity.WARN, f"{title} TTL differs across servers: {parts}")
+            add(
+                Severity.INFO,
+                f"{title} TTL varies across servers: {min(ttls)}s to {max(ttls)}s "
+                f"({len(ttls)} different values).",
+            )
+            for ttl, where in sorted(ttls.items()):
+                add(None, f"    {ttl}s: {servers_text(where)}", detail=True)
         if len(sig_sets) > 1:
             varying_sigs += 1
             add(Severity.INFO, f"{title}: RRSIG bytes differ ({len(sig_sets)} sets).", detail=True)
@@ -2299,7 +2386,13 @@ def analyse_rrsets(zone: ZoneData, obs: Observations) -> list[Line]:
             f"RRSIG bytes differ across servers on {varying_sigs} RRset(s). This is normal "
             "for online signing and multi-signer setups; section F checks the signatures.",
         )
-    add(Severity.OK, f"{consistent} of {len(questions)} name and type combinations are consistent.")
+    if not compared:
+        add(Severity.NOTE, NOT_CHECKED)
+    else:
+        add(
+            Severity.OK if consistent == compared else None,
+            f"{consistent} of {compared} name and type combinations are consistent.",
+        )
     return lines
 
 
@@ -2331,7 +2424,10 @@ def analyse_signing(zone: ZoneData, chain: Chain, obs: Observations) -> list[Lin
         add(Severity.NOTE, "Zone is signed but has no DS in the parent, so it isn't validated (an island).")
     elif not chain.key_variants:
         state = "unknown"
-        add(Severity.FAIL, "No server returned a usable DNSKEY answer.")
+        if zone_answered(zone):
+            add(Severity.FAIL, "No server returned a usable DNSKEY answer.")
+        else:
+            add(Severity.NOTE, NOT_CHECKED)
     elif has_ds:
         state = "unsigned + DS"
         add(Severity.FAIL, "BOGUS: the parent has a DS, but the zone is unsigned.")
@@ -2473,8 +2569,10 @@ def chain_lines(chain: Chain, chains: dict[Name, Chain], obs: Observations) -> l
 
     for name, reason in sorted(chain.ds_unusable.items()):
         add(Severity.WARN, f"  Parent server {name} gave no usable DS answer: {reason}")
-    for name, reason in sorted(chain.key_unusable.items()):
-        add(Severity.WARN, f"  Server {name} gave no usable DNSKEY answer: {reason}")
+    answered = zone_answered(zone)
+    if answered:
+        for name, reason in sorted(chain.key_unusable.items()):
+            add(Severity.WARN, f"  Server {name} gave no usable DNSKEY answer: {reason}")
     if len(chain.ds_variants) > 1 and chain.parent is not None:
         add(Severity.FAIL, f"  Parent servers return {len(chain.ds_variants)} different DS sets.")
     if len(chain.key_variants) > 1:
@@ -2535,7 +2633,16 @@ def chain_lines(chain: Chain, chains: dict[Name, Chain], obs: Observations) -> l
     if chain.inherited_from is None:
         for reason in chain.reasons:
             state = "BOGUS" if chain.own_state in ("BOGUS", "PARTIAL") else chain.own_state
-            add(Severity.FAIL, f"  {state} {chain.zone}: {reason}")
+            # Section B has already reported a fully checked zone as unreachable.
+            lines.append(
+                Line(
+                    Severity.FAIL,
+                    f"  {state} {chain.zone}: {reason}",
+                    chain.zone,
+                    section,
+                    in_summary=answered or not zone.full,
+                )
+            )
     elif chain.reasons:
         for reason in chain.reasons:
             add(Severity.FAIL, f"  Own fault at {chain.zone}, separate from the inherited one: {reason}")
@@ -2744,11 +2851,8 @@ def dependency_edges(obs: Observations) -> dict[Name, list[tuple[str, Name]]]:
         zone = obs.zones[name]
         out: list[tuple[str, Name]] = []
         if obs.ns_domains and name in obs.full_zones:
-            targets = {
-                lookup.zone
-                for lookup in zone.hosts.values()
-                if lookup.zone is not None and lookup.zone != name and lookup.zone in in_scope
-            }
+            hosting = {ns_hosting_zone(lookup) for lookup in zone.hosts.values()}
+            targets = {zone_name for zone_name in hosting if zone_name != name and zone_name in in_scope}
             out += [("ns", target) for target in sorted(targets)]
         if zone.parent is not None:
             out.append(("path", zone.parent))
@@ -2860,6 +2964,11 @@ def analyse(
         paths = enumerate_chain_paths(lineage)
         report.paths[name] = paths
         report.path_lines += _path_lines(name, paths, max_paths)
+    standby = {p.text(): p for paths in report.paths.values() for p in paths if p.status == "STANDBY"}
+    if standby:
+        report.path_lines.append(Line(None, "Unused trust anchors:", None, "F. Chain of trust"))
+        for text in sorted(standby):
+            report.path_lines.append(Line(None, f"  STANDBY  {text}", None, "F. Chain of trust"))
 
     progress("Tracing dependencies")
     _propagate_ns_faults(obs, report)
@@ -2900,12 +3009,13 @@ def _lineage(chain: Chain) -> list[Chain]:
 
 
 def _path_lines(name: Name, paths: list[ChainPath], max_paths: int) -> list[Line]:
+    paths = [path for path in paths if path.status != "STANDBY"]  # listed once, separately
     counts: dict[str, int] = defaultdict(int)
     for path in paths:
         counts[path.status] += 1
     summary = ", ".join(f"{count} {status.lower()}" for status, count in sorted(counts.items()))
     lines = [Line(None, f"Paths to {name}: {summary or 'none'}", name, "F. Chain of trust")]
-    order = {"OK": 0, "PARTIAL": 1, "INSECURE": 2, "UNVERIFIABLE": 3, "STANDBY": 4, "DEAD": 5}
+    order = {"OK": 0, "PARTIAL": 1, "INSECURE": 2, "UNVERIFIABLE": 3, "DEAD": 4}
     shown = sorted(paths, key=lambda p: order.get(p.status, 9))
     for path in shown[:max_paths]:
         lines.append(Line(None, f"  {path.status:<8} {path.text()}", name, "F. Chain of trust"))
@@ -2929,7 +3039,7 @@ def _propagate_ns_faults(obs: Observations, report: Report) -> None:
     for name in obs.full_zones:
         zone = obs.zones[name]
         for ns_name, lookup in sorted(zone.hosts.items()):
-            target = lookup.zone
+            target = ns_hosting_zone(lookup)
             if target is None or target == name or target not in report.chains:
                 continue
             chain = report.chains[target]
@@ -2966,10 +3076,25 @@ def _zone_status_text(obs: Observations, report: Report, name: Name) -> str:
     return text
 
 
+def _missing_ns(obs: Observations, name: Name) -> list[tuple[str, Name]]:
+    """Nameservers of a zone that don't exist, for showing in the dependency tree."""
+    if not obs.ns_domains or name not in obs.full_zones:
+        return []
+    return [
+        ("missing", ns_name)
+        for ns_name, lookup in sorted(obs.zones[name].hosts.items())
+        if ns_hosting_zone(lookup) is None and lookup.zone is not None
+    ]
+
+
 def _dependency_lines(obs: Observations, report: Report, max_paths: int) -> list[Line]:
     edges = dependency_edges(obs)
     section = "Dependencies"
-    lines: list[Line] = [Line(None, f"Dependencies of {obs.target}", None, section)]
+    lines: list[Line] = [
+        Line(None, "[ns] hosts a nameserver of the zone to its left. [path] is that zone's parent.", None, section),
+        Line(None, "", None, section),
+        Line(None, f"Dependencies of {obs.target}", None, section),
+    ]
     shown: set[Name] = set()
 
     def status_of(name: Name) -> str:
@@ -2996,10 +3121,24 @@ def _dependency_lines(obs: Observations, report: Report, max_paths: int) -> list
             return
         shown.add(node)
         lines.append(Line(None, f"{head}  {status_of(node)}", None, section))
-        children = edges.get(node, [])
+        children = _missing_ns(obs, node) + edges.get(node, [])
         extension = "" if top else ("    " if tail else "│   ")
         for index, (child_kind, child) in enumerate(children):
-            walk(child, child_kind, prefix + extension, index == len(children) - 1, stack + [node], False)
+            last = index == len(children) - 1
+            if child_kind == "missing":
+                lookup = obs.zones[node].hosts[child]
+                joint = "└─ " if last else "├─ "
+                lines.append(
+                    Line(
+                        None,
+                        f"  {prefix}{extension}{joint}[ns] {child}  FAIL doesn't exist "
+                        f"(NXDOMAIN from {lookup.zone})",
+                        None,
+                        section,
+                    )
+                )
+            else:
+                walk(child, child_kind, prefix + extension, last, stack + [node], False)
 
     walk(obs.target, "", "", True, [], True)
 
@@ -3008,15 +3147,26 @@ def _dependency_lines(obs: Observations, report: Report, max_paths: int) -> list
     for path in enumerate_dependency_paths(obs.target, edges):
         all_paths += 1
         if len(printed) < max_paths:
-            worst = max(report.worst(node) for _, node in path)
+            # The first zone's own result is reported already, and would mask the rest.
+            hops = [report.worst(node) for _, node in path[1:]]
+            worst = max(hops, default=Severity.OK)
             status = worst.name if worst >= Severity.WARN else "OK"
-            text = " → ".join(
-                (f"[{kind}] " if kind else "") + str(node) for kind, node in path
-            )
-            printed.append(Line(None, f"  {status:<5} {text}", None, section))
+            parts = [str(path[0][1])] + [
+                f"[{kind}] {node}" + (f" ({hop.name})" if hop >= Severity.WARN else "")
+                for (kind, node), hop in zip(path[1:], hops)
+            ]
+            printed.append(Line(None, f"  {status:<5} {' → '.join(parts)}", None, section))
     lines.append(Line(None, "", None, section))
     capped = "at least " if all_paths >= PATH_COUNT_LIMIT else ""
     lines.append(Line(None, f"Dependency paths: {capped}{all_paths}", None, section))
+    lines.append(
+        Line(
+            None,
+            "Each status is the worst zone after the first. A path stops where the next zone would repeat.",
+            None,
+            section,
+        )
+    )
     lines += printed
     if all_paths > len(printed):
         lines.append(
@@ -3073,6 +3223,14 @@ class Palette:
 
     def tag(self, severity: Severity) -> str:
         return self.paint(f"{severity.name:<4}", SEVERITY_COLOURS[severity]) + "  "
+
+
+def _names_its_zone(text: str, zone: Name | None) -> bool:
+    """Whether a line already starts with its zone, so that it needs no prefix."""
+    if zone is None:
+        return True
+    pattern = rf"(?:(?:BOGUS|INSECURE|UNKNOWN|PARTIAL) )?{re.escape(str(zone))}(?:[ :]|$)"
+    return re.match(pattern, text) is not None
 
 
 def render(report: Report, verbose: bool = False, out=None, colour: bool = False) -> None:
@@ -3152,12 +3310,11 @@ def render(report: Report, verbose: bool = False, out=None, colour: bool = False
             print(palette.words(f"What-if: {line.text}"), file=out)
     problems = sorted(
         (line for line in all_lines if line.severity >= Severity.WARN and line.in_summary),
-        key=lambda line: -line.severity,
+        key=lambda line: (-line.severity, line.zone != obs.target),
     )
     for line in problems:
         text = line.text.strip(" ├└│─")
-        named = line.zone is None or text.startswith(f"BOGUS {line.zone}:")
-        where = "" if named else f"{line.zone}: "
+        where = "" if _names_its_zone(text, line.zone) else f"{line.zone}: "
         print(f"{palette.tag(line.severity)}{where}{palette.words(text)}", file=out)
 
 

@@ -707,6 +707,133 @@ def test_partly_cohosted_parent_names_the_authoritative_servers(world):
 # ---------------------------------------------------------------------------
 
 
+def refuse_zone(zone, ips=None):
+    """A hook making servers refuse everything about a zone."""
+
+    def hook(address, proto, qname, qtype, response):
+        if qname.is_subdomain(zone) and (ips is None or address in ips):
+            # The parent still answers about its child, so leave its servers alone.
+            if ips is not None or not parent_side(response):
+                response.set_rcode(dns.rcode.REFUSED)
+                response.answer.clear()
+                response.authority.clear()
+                response.additional.clear()
+                response.flags &= ~dns.flags.AA
+        return response
+
+    return hook
+
+
+def parent_side(response) -> bool:
+    """A referral, or a DS answer or denial, which only the parent's servers give."""
+    question = response.question[0]
+    if question.rdtype == T.DS:
+        return True
+    return not response.flags & dns.flags.AA and bool(response.authority)
+
+
+def only_at(world, zone_name):
+    """Make every server of a zone refuse it, leaving the parent's answers alone."""
+    zone = N(zone_name)
+    return refuse_zone(zone, set(world.ips_of(zone_name)))
+
+
+def test_one_unreachable_zone_gives_one_failure(healthy):
+    healthy.hook = only_at(healthy, "example.com.")
+    result = healthy.run("example.com.")
+    fails = [line.text for line in result.lines(cd.Severity.FAIL) if line.in_summary]
+    assert len(fails) == 1, fails
+    assert "the zone is unreachable: refusing (REFUSED)" in fails[0]
+    assert "Not checked" in result.text
+    # The table still shows what each server did.
+    for ip in healthy.ips_of("example.com."):
+        assert ip in result.text and "REFUSED" in result.text
+
+
+def test_nothing_answering_gives_no_false_ok(healthy):
+    healthy.hook = only_at(healthy, "example.com.")
+    result = healthy.run("example.com.")
+    sections = ("C. Zone version", "D. RRset consistency", "E. DNSSEC signing")
+    for line in result.report.zone_lines[N("example.com.")]:
+        if line.section in sections:
+            assert line.severity == cd.Severity.NOTE, line
+            assert "Not checked" in line.text
+
+
+def test_partial_failures_are_still_reported_per_server(healthy):
+    ip = healthy.ips_of("example.com.")[0]
+    healthy.hook = refuse_zone(N("example.com."), {ip})
+    result = healthy.run("example.com.")
+    assert f"({ip}) over UDP and TCP: refusing" in result.fails()
+    assert "the zone is unreachable" not in result.fails()
+    assert "SOA serial 100" in result.text
+
+
+def test_parent_ns_is_shown_even_when_nothing_answers(healthy):
+    healthy.hook = only_at(healthy, "example.com.")
+    result = healthy.run("example.com.")
+    assert "Parent lists: ns1.example.com., ns2.example.com." in result.text
+    delegation = [
+        line for line in result.report.zone_lines[N("example.com.")] if line.section == "A. Delegation"
+    ]
+    assert delegation[0].text == "Parent zone: com."
+
+
+def test_verdict_is_insecure_when_no_ds_is_proven_and_nothing_answers(world):
+    world.add_zone("example.com.", ds=False)
+    world.hook = only_at(world, "example.com.")
+    chain = world.run("example.com.").chain("example.com.")
+    assert chain.state == "INSECURE"
+    assert chain.verdict() == (
+        "INSECURE (no DS proven by the parent; the zone's own signing couldn't be checked)"
+    )
+
+
+def test_verdict_is_unknown_when_a_ds_exists_and_nothing_answers(healthy):
+    healthy.hook = only_at(healthy, "example.com.")
+    result = healthy.run("example.com.")
+    assert result.chain("example.com.").state == "UNKNOWN"
+    assert "no server returned a usable DNSKEY answer" in result.fails()
+
+
+def test_invalid_proof_is_still_bogus_when_nothing_answers(world):
+    world.add_zone("example.com.", ds=False, proof="none")
+    world.hook = only_at(world, "example.com.")
+    chain = world.run("example.com.").chain("example.com.")
+    assert chain.own_state == "BOGUS"
+    assert "no NSEC or NSEC3 proof" in chain.reasons[0]
+
+
+def test_nameserver_with_no_address_gets_a_table_row(world):
+    world.add_zone("provider.org.")
+    ip = world.ips_of("provider.org.")[0]
+    world.add_zone("example.com.", ns={"ns1.provider.org.": ip, "drns1.missing.org.": None})
+    result = world.run("example.com.")
+    assert any(
+        line.text.startswith("drns1.missing.org.") and "no address" in line.text
+        for line in result.report.zone_lines[N("example.com.")]
+    )
+
+
+def test_not_aa_is_only_shown_on_noerror():
+    request = dns.message.make_query("example.com.", T.SOA)
+    response = dns.message.make_response(request)
+    response.flags &= ~dns.flags.AA
+    probe = cd.Probe("192.0.2.1", "udp", N("example.com."), T.SOA, "ok", msg=response, rtt=0.01)
+    assert "not-aa" in probe.outcome()
+    response.set_rcode(dns.rcode.REFUSED)
+    assert "not-aa" not in probe.outcome()
+
+
+def test_glue_wording_when_there_is_none_to_compare(world):
+    world.add_zone("provider.org.")
+    ip = world.ips_of("provider.org.")[0]
+    world.add_zone("example.com.", ns={"ns1.provider.org.": ip})
+    result = world.run("example.com.")
+    assert "No glue given, and none is required." in result.text
+    assert "0 address" not in result.text
+
+
 def test_unreachable_on_one_transport_only(healthy):
     ip = healthy.ips_of("example.com.")[0]
 
@@ -721,21 +848,42 @@ def test_unreachable_on_one_transport_only(healthy):
     assert f"({ip}) over UDP" not in result.fails()
 
 
-def test_refusing_and_lame_are_told_apart(healthy):
-    refusing, lame = healthy.ips_of("example.com.")
+def test_refusing_is_reported(healthy):
+    ip = healthy.ips_of("example.com.")[0]
+    healthy.hook = refuse_zone(N("example.com."), {ip})
+    result = healthy.run("example.com.")
+    assert f"({ip}) over UDP and TCP: refusing (REFUSED)" in result.fails()
+
+
+def test_lame_is_told_apart_from_refusing(healthy):
+    ip = healthy.ips_of("example.com.")[0]
 
     def hook(address, proto, qname, qtype, response):
-        if qname.is_subdomain(N("example.com.")) and address == refusing:
-            response.set_rcode(dns.rcode.REFUSED)
-            response.answer.clear()
-        if qname.is_subdomain(N("example.com.")) and address == lame:
+        if qname.is_subdomain(N("example.com.")) and address == ip:
             response.flags &= ~dns.flags.AA
         return response
 
     healthy.hook = hook
     result = healthy.run("example.com.")
-    assert f"({refusing}) over UDP: refusing (REFUSED)" in result.fails()
-    assert f"({lame}) over UDP: lame" in result.fails()
+    assert f"({ip}) over UDP and TCP: lame" in result.fails()
+
+
+def test_different_failures_on_each_transport_get_their_own_lines(healthy):
+    ip = healthy.ips_of("example.com.")[0]
+
+    def hook(address, proto, qname, qtype, response):
+        if address == ip and qname.is_subdomain(N("example.com.")):
+            if proto == "tcp":
+                raise dns.exception.Timeout
+            response.set_rcode(dns.rcode.REFUSED)
+            response.answer.clear()
+            response.flags &= ~dns.flags.AA
+        return response
+
+    healthy.hook = hook
+    result = healthy.run("example.com.")
+    assert f"({ip}) over UDP: refusing (REFUSED)" in result.fails()
+    assert f"({ip}) over TCP: unreachable" in result.fails()
 
 
 def test_udp_truncation_where_tcp_fails_is_a_fault(healthy):
@@ -1296,7 +1444,8 @@ def test_scope_both_flags_reaches_everything(provider_world):
 def test_ns_domains_follows_dependencies_of_dependencies(world):
     world.add_zone("third.org.")
     third_ip = world.ips_of("third.org.")[0]
-    world.add_zone("provider.org.", ns={"ns1.third.org.": third_ip})
+    provider = world.add_zone("provider.org.", ns={"ns1.third.org.": third_ip})
+    provider.set("ns1.provider.org.", T.A, third_ip)
     world.add_zone("example.com.", ns={"ns1.provider.org.": third_ip})
     result = world.run("example.com.", ns_domains=True)
     assert names(result.obs.full_zones) == {"example.com.", "provider.org.", "third.org."}
@@ -1391,6 +1540,131 @@ def test_summary_names_the_zone_even_if_the_message_contains_it(healthy):
     zone.set("example.com.", T.NS, "ns1.example.com.")
     summary = healthy.run("example.com.").text.split("=== Summary ===")[1]
     assert "FAIL  example.com.: NS in the parent but not the zone: ns2.example.com." in summary
+
+
+def path_lines(result) -> list[str]:
+    return [
+        line.text.strip()
+        for line in result.report.dependency_lines
+        if "→" in line.text
+    ]
+
+
+def test_path_status_ignores_a_failing_start_zone(provider_world):
+    zone = provider_world.zones[N("example.com.")]
+    zone.set("example.com.", T.NS, "ns1.provider.org.", "extra.provider.org.")
+    result = provider_world.run("example.com.", ns_domains=True)
+    assert result.report.worst(N("example.com.")) == cd.Severity.FAIL
+    assert path_lines(result)
+    for line in path_lines(result):
+        assert line.startswith("OK "), line
+        assert "(FAIL)" not in line
+
+
+def test_path_status_marks_the_hop_with_the_problem(provider_world):
+    ip = provider_world.ips_of("provider.org.")[1]
+    clone = provider_world.copy_for(ip, provider_world.zones[N("provider.org.")])
+    clone.set("provider.org.", T.SOA, "ns1.provider.org. hostmaster.provider.org. 150 2 3 4 5")
+    result = provider_world.run("example.com.", ns_domains=True)
+    marked = [line for line in path_lines(result) if "[ns] provider.org. (WARN)" in line]
+    assert marked and marked[0].startswith("WARN ")
+    assert any(line.startswith("OK ") and "provider.org." not in line for line in path_lines(result))
+
+
+def test_dependency_report_explains_itself(provider_world):
+    text = provider_world.run("example.com.", ns_domains=True).text
+    assert "[ns] hosts a nameserver of the zone to its left" in text
+    assert "Each status is the worst zone after the first" in text
+
+
+def missing_ns_world(world):
+    world.add_zone("provider.org.")
+    ip = world.ips_of("provider.org.")[0]
+    world.add_zone("uk.", ns={"ns.uk.": None})
+    world.add_zone("example.com.", ns={"ns1.provider.org.": ip, "drns1.missing.uk.": None})
+    return world
+
+
+def test_nonexistent_nameserver_adds_no_zone_to_the_checks(world):
+    result = missing_ns_world(world).run("example.com.", ns_domains=True)
+    assert names(result.obs.full_zones) == {"example.com.", "provider.org."}
+    assert "uk." not in names(result.obs.chain_zones)
+
+
+def test_nonexistent_nameserver_is_a_leaf_in_the_tree(world):
+    result = missing_ns_world(world).run("example.com.", ns_domains=True)
+    assert "[ns] drns1.missing.uk.  FAIL doesn't exist (NXDOMAIN from uk.)" in result.text
+    assert "[ns] uk." not in result.text
+
+
+def test_nonexistent_nameserver_says_who_lists_it(world):
+    result = missing_ns_world(world).run("example.com.")
+    assert "NS drns1.missing.uk., listed by the parent and the zone, doesn't exist (NXDOMAIN from uk.)" in result.fails()
+
+
+def test_unreachable_nameserver_zone_is_still_a_dependency(world):
+    world.add_zone("provider.org.")
+    ip = world.ips_of("provider.org.")[0]
+    world.add_zone("example.com.", ns={"ns1.provider.org.": ip})
+    provider_ips = set(world.ips_of("provider.org."))
+
+    def hook(address, proto, qname, qtype, response):
+        if address in provider_ips and qname.is_subdomain(N("provider.org.")):
+            raise dns.exception.Timeout
+        return response
+
+    world.hook = hook
+    result = world.run("example.com.", ns_domains=True)
+    assert "provider.org." in names(result.obs.full_zones)
+
+
+def test_cyclic_nameserver_zone_is_still_a_dependency(world):
+    make_cycle(world, glue_on_a=False)
+    result = world.run("a-cycle.com.", ns_domains=True)
+    assert "b-cycle.org." in names(result.obs.full_zones)
+
+
+def test_ttl_differences_are_info_and_state_the_range(healthy):
+    zone = healthy.zones[N("example.com.")]
+    zone.set("example.com.", T.TXT, '"one"', ttl=300)
+    clone = healthy.copy_for(healthy.ips_of("example.com.")[1], zone)
+    clone.set("example.com.", T.TXT, '"one"', ttl=20)
+    result = healthy.run("example.com.")
+    assert result.code == 0, result.text
+    assert "example.com. TXT TTL varies across servers: 20s to 300s (2 different values)." in result.text
+    assert "20s: " not in result.text
+    verbose = io.StringIO()
+    cd.render(result.report, verbose=True, out=verbose)
+    assert "20s: " in verbose.getvalue() and "300s: " in verbose.getvalue()
+
+
+def test_summary_never_doubles_the_zone_name(healthy):
+    zone = healthy.zones[N("example.com.")]
+    zone.set("example.com.", T.TXT, '"one"')
+    clone = healthy.copy_for(healthy.ips_of("example.com.")[1], zone)
+    clone.set("example.com.", T.TXT, '"two"')
+    set_ds(healthy, "example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
+    summary = healthy.run("example.com.").text.split("=== Summary ===")[1]
+    assert "WARN  example.com. TXT differs" in summary
+    assert "FAIL  BOGUS example.com.: " in summary
+    assert "example.com.: example.com." not in summary
+    assert "FAIL  example.com.: BOGUS" not in summary
+
+
+def test_summary_leads_with_the_specified_domain(provider_world):
+    for name in ("provider.org.", "example.com."):
+        zone = provider_world.zones[N(name)]
+        zone.set(name, T.NS, f"ns1.{name}", f"extra.{name}")
+    summary = provider_world.run("example.com.", ns_domains=True).text.split("=== Summary ===")[1]
+    assert summary.index("FAIL  example.com.") < summary.index("FAIL  provider.org.")
+
+
+def test_standby_anchor_is_listed_once(provider_world):
+    other = Key(257)
+    anchors = provider_world.anchors + [dns.dnssec.make_ds(dns.name.root, other.dnskey, "SHA256")]
+    result = provider_world.run("example.com.", ns_domains=True, anchors=anchors)
+    assert len(result.report.paths) == 2
+    assert result.text.count("STANDBY ") == 1
 
 
 def test_no_dependency_report_without_a_flag(provider_world):
