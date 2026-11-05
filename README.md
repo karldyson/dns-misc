@@ -69,6 +69,110 @@ of keys is done.
 Understanding of the TTLs involved and the timings and wait periods is expected to be understood by the
 operator.
 
+## check_domain.py
+
+check_domain.py [options] <domain>
+
+Checks that a domain is correctly delegated, served and signed. It isn't a resolver: it asks every
+nameserver on every address, over UDP and TCP, and reports every disagreement and broken path, even
+where a resolver would succeed by another route.
+
+Nameservers are found by walking down from the root. The only recursive query it can make is the
+optional `--root-resolver` lookup, which is used just to locate the root servers.
+
+### Installing
+
+This one is Python, and needs dnspython in a virtual environment:
+
+    python3 -m venv .venv
+    .venv/bin/pip install -r requirements.txt
+    .venv/bin/python check_domain.py example.com
+
+### What it checks
+
+* **Delegation:** the parent's NS set and glue against the zone's own data. If the parent's servers
+  answer authoritatively for the domain, this can't be observed, and the output says so.
+* **Reachability:** every nameserver on every address, over UDP and TCP.
+* **Zone version:** the SOA serial on every server.
+* **RRset consistency:** SOA, NS, DNSKEY, CDS, CDNSKEY, NSEC3PARAM, A, AAAA, MX, TXT, CAA and HTTPS
+  at the apex, the addresses of in-domain nameservers, and anything added with `--check`.
+* **Signing:** whether the zone is signed, with or without a DS, along with signature validity,
+  algorithm rules and CDS/CDNSKEY. A signed zone with no DS gets the DS records it could publish.
+* **Chain of trust:** every path from the root trust anchors to the zone's data, each listed with its
+  status. Differing answers are grouped into variants, and each variant of the DS set is checked
+  against each variant of the DNSKEY set, which catches faults that only appear when a resolver
+  mixes answers from different servers, such as mid-rollover.
+
+A BOGUS result is reported with its reason, and checking continues. A zone below a bogus one keeps
+its own faults separate from the inherited one.
+
+### Options
+
+    --ds 'TEXT'         candidate DS record(s) to evaluate (repeatable)
+    --ds-file FILE      file of candidate DS records (repeatable; '-' = stdin)
+    --check NAME/TYPE   extra RRset to compare across servers (repeatable; e.g. www/A)
+    --full-path         run the full checks on every zone from the root to the domain
+    --ns-domains        run the full checks on the zones hosting the domain's nameservers
+    --root-resolver IP  use this recursive resolver only to locate the root servers, e.g. 9.9.9.9
+                        (default: built-in root hints)
+    --trust-anchor F    override the built-in root trust anchors
+    -4 / -6             only test that address family
+    --timeout N         per-attempt timeout in seconds (default 3)
+    --retries N         UDP attempts before calling a server unreachable (default 2)
+    --jobs N            servers probed in parallel (default 16)
+    --max-paths N       paths to print per list (default 1000)
+    -v                  show every result, even where all agree
+
+Exit code: 0 no issues, 1 warnings only, 2 failures, 3 usage or runtime error. NOTE and INFO lines
+don't affect it, and neither do what-if verdicts.
+
+### Testing a DS before publishing it
+
+`--ds` and `--ds-file` take full DS records, bare `tag alg digtype digest` or BIND `dsset-` files. Each
+candidate is checked against the live DNSKEY answers in two scenarios, replacing the current DS set
+and adding to it, and each gets a verdict: `FIXES`, `BREAKS`, `NO CHANGE`, `PARTIAL` or
+`SECURE → INSECURE`. Nothing is published.
+
+### Scope
+
+By default the domain gets the full checks, and its ancestors get only the chain of trust.
+
+| Flags                       | Full checks                                         | Chain only                 |
+|-----------------------------|-----------------------------------------------------|----------------------------|
+| None                        | The domain                                          | Its ancestors              |
+| `--full-path`               | The domain and every ancestor                       | None                       |
+| `--ns-domains`              | The domain and its nameservers' zones, transitively | Ancestors of all of those  |
+| `--full-path --ns-domains`  | Everything reachable through either relationship    | None                       |
+
+Either flag adds a dependency tree and a list of every dependency path, each with its worst status.
+Each zone is only checked once, and cycles such as `com.` and `gtld-servers.net.` are handled.
+
+The cost grows quickly. For example, on a typical connection in November 2026:
+
+| Command                                     | Zones fully checked | Queries | Time  |
+|---------------------------------------------|---------------------|---------|-------|
+| `cloudflare.com`                            | 1                   | 1,240   | 3s    |
+| `--full-path cloudflare.com`                | 3                   | 3,930   | 28s   |
+| `--ns-domains amazon.com`                   | 5                   | 2,911   | 13s   |
+| `--full-path --ns-domains amazon.com`       | 24                  | 13,143  | 1m47s |
+
+### Known limits
+
+* Results come from one vantage point. Other anycast instances of the same address may behave
+  differently.
+* Data that changes during the run, such as a serial mid-propagation, shows as an inconsistency. Busy
+  zones such as `com.` often show this, so re-run to see whether it settles.
+* Consistency checks cover the RRsets listed above, not the whole zone.
+* The larger scopes send many queries, including to the root and TLD servers. Rate limiting could
+  look like an unreachable server, so re-check a timeout on its own before believing it.
+
+### Tests
+
+The tests run offline against in-memory signed zones:
+
+    .venv/bin/pip install -r requirements-dev.txt
+    .venv/bin/python -m pytest tests
+
 ## ToDo
 
 * Add ability to specify nameserver(s) for parent zone
