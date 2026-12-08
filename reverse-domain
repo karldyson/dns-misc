@@ -1,0 +1,12 @@
+#!/usr/bin/perl
+
+use strict;
+
+if(@ARGV) {
+	print join('.', reverse(split /\./, shift()))."\n";
+} else {
+	while(<STDIN>) {
+		chomp;
+		print join('.', reverse(split /\./, $_))."\n";
+	}
+}

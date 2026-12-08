@@ -69,6 +69,22 @@ of keys is done.
 Understanding of the TTLs involved and the timings and wait periods is expected to be understood by the
 operator.
 
+## sort-domainwise
+
+ls /path/to/zonefiles | sort-domainwise
+
+sort-domainwise < list-of-domains
+
+This utility can be used to sort a list of domains by label right-to-left
+
+## reverse-domain
+
+reverse-domain some.domain.example
+
+cat list-of-domains | reverse-domain
+
+This utility will output each domain reversed, so some.domain.example => example.domain.some
+
 ## check_domain.py
 
 check_domain.py [options] <domain>

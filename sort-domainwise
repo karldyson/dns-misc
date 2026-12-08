@@ -1,0 +1,17 @@
+#!/usr/bin/perl
+
+use strict;
+
+my @l;
+while(<STDIN>) {
+	chomp;
+	push @l, $_;
+}
+
+for my $l (sort domainwise @l) {
+	print "$l\n";
+}
+
+sub domainwise {
+	return join('.', reverse(split /\./, $a)) cmp join('.', reverse(split /\./, $b));
+}
