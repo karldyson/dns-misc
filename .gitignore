@@ -48,3 +48,8 @@ Thumbs.db
 *.mov
 *.wmv
 
+
+# Python virtual environment and caches
+.venv/
+__pycache__/
+.pytest_cache/
