@@ -1693,59 +1693,67 @@ def test_path_enumeration_terminates_on_cycles():
 
 
 def whatif(result) -> dict[str, str]:
+    """The verdict for each zone listed under "If published:"."""
     found = {}
     for line in result.report.whatif_lines:
-        for label in ("Replace", "Add"):
-            if line.text.startswith(f"{label}:"):
-                found[label] = line.text.split(":", 1)[1].strip()
+        if line.zone is None:
+            continue
+        rest = line.text.strip()[len(str(line.zone)) + 1 :]
+        if not rest.startswith("DS "):
+            found[str(line.zone)] = rest
     return found
 
 
-def good_ds(world, name="example.com."):
+def cand(rd, owner="example.com.", mode="add"):
+    return cd.Candidate(N(owner), rd, mode, "test")
+
+
+def good_ds(world, name="example.com.", mode="add"):
     zone = world.zones[N(name)]
-    return dns.dnssec.make_ds(zone.name, zone.ksk.dnskey, "SHA256")
+    return cand(dns.dnssec.make_ds(zone.name, zone.ksk.dnskey, "SHA256"), name, mode)
 
 
-def bad_ds(world, name="example.com."):
+def bad_ds(world, name="example.com.", mode="add"):
     tag = world.zones[N(name)].ksk.tag
-    return dns.rdata.from_text(IN, T.DS, f"{tag} 15 2 {'AB' * 32}")
+    return cand(dns.rdata.from_text(IN, T.DS, f"{tag} 15 2 {'AB' * 32}"), name, mode)
 
 
 def test_whatif_wrong_ds_breaks_on_replace_and_is_dead_on_add(healthy):
-    result = healthy.run("example.com.", candidates=[bad_ds(healthy)])
-    verdicts = whatif(result)
-    assert verdicts["Replace"].startswith("BREAKS (SECURE → BOGUS)")
-    assert verdicts["Add"] == "NO CHANGE, plus 1 dead path(s)"
+    result = healthy.run("example.com.", candidates=[bad_ds(healthy, mode="replace")])
+    assert whatif(result)["example.com."].startswith("BREAKS (SECURE → BOGUS)")
     assert "digest doesn't match" in result.text
+    result = healthy.run("example.com.", candidates=[bad_ds(healthy)])
+    assert whatif(result)["example.com."] == "NO CHANGE, plus 1 dead path(s)"
 
 
 def test_whatif_current_ds_changes_nothing(healthy):
-    verdicts = whatif(healthy.run("example.com.", candidates=[good_ds(healthy)]))
-    assert verdicts == {"Replace": "NO CHANGE", "Add": "NO CHANGE"}
+    for mode in ("add", "replace"):
+        verdicts = whatif(healthy.run("example.com.", candidates=[good_ds(healthy, mode=mode)]))
+        assert verdicts == {"example.com.": "NO CHANGE"}
 
 
 def test_whatif_correct_ds_fixes_a_bogus_zone(healthy):
-    correct = good_ds(healthy)
+    correct = good_ds(healthy, mode="replace")
     set_ds(healthy, "example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
     result = healthy.run("example.com.", candidates=[correct])
-    verdicts = whatif(result)
-    assert verdicts["Replace"].startswith("FIXES (BOGUS → SECURE)")
-    assert verdicts["Add"].startswith("FIXES (BOGUS → SECURE)")
-    assert "plus 1 dead path" in verdicts["Add"]
+    assert whatif(result)["example.com."] == "FIXES (BOGUS → SECURE)"
     assert result.code == 2  # the live fault still counts
+    correct.mode = "add"
+    result = healthy.run("example.com.", candidates=[correct])
+    assert whatif(result)["example.com."] == "FIXES (BOGUS → SECURE), plus 1 dead path(s)"
 
 
 def test_whatif_ds_for_an_island_secures_it(world):
     world.add_zone("example.com.", ds=False)
     verdicts = whatif(world.run("example.com.", candidates=[good_ds(world)]))
-    assert verdicts["Replace"].startswith("FIXES (INSECURE → SECURE)")
+    assert verdicts["example.com."].startswith("FIXES (INSECURE → SECURE)")
 
 
 def test_whatif_ds_for_an_unsigned_zone_breaks_it(world):
     world.add_zone("example.com.", signed=False, ds=False)
-    candidate = dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")
+    candidate = cand(dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}"))
     verdicts = whatif(world.run("example.com.", candidates=[candidate]))
-    assert verdicts["Replace"].startswith("BREAKS (INSECURE → BOGUS)")
+    assert verdicts["example.com."].startswith("BREAKS (INSECURE → BOGUS)")
 
 
 def test_whatif_partial_when_only_some_servers_have_the_key(healthy):
@@ -1756,11 +1764,13 @@ def test_whatif_partial_when_only_some_servers_have_the_key(healthy):
     clone.keys = [clone.ksk, clone.zsk]
     clone.signers = {T.DNSKEY: clone.ksk}
     clone.publish_keys()
-    candidate = dns.dnssec.make_ds(zone.name, clone.ksk.dnskey, "SHA256")
-    verdicts = whatif(healthy.run("example.com.", candidates=[candidate]))
-    assert verdicts["Replace"] in ("NO CHANGE", "PARTIAL (works only with some server variants)")
-    # The current state is PARTIAL too, because the live DS only reaches one set.
+    candidate = cand(dns.dnssec.make_ds(zone.name, clone.ksk.dnskey, "SHA256"), mode="replace")
     result = healthy.run("example.com.", candidates=[candidate])
+    assert whatif(result)["example.com."] in (
+        "NO CHANGE",
+        "PARTIAL (works only with some server variants)",
+    )
+    # The current state is PARTIAL too, because the live DS only reaches one set.
     assert result.chain("example.com.").own_state == "PARTIAL"
 
 
@@ -1771,26 +1781,81 @@ def test_whatif_partial_from_a_secure_state(healthy):
     clone = healthy.copy_for(ip, zone)
     clone.keys = [clone.ksk, clone.zsk, extra]
     clone.publish_keys([clone.ksk, extra])
-    candidate = dns.dnssec.make_ds(zone.name, extra.dnskey, "SHA256")
+    candidate = cand(dns.dnssec.make_ds(zone.name, extra.dnskey, "SHA256"), mode="replace")
     result = healthy.run("example.com.", candidates=[candidate])
-    assert whatif(result)["Replace"].startswith("PARTIAL")
+    assert whatif(result)["example.com."].startswith("PARTIAL")
+    assert "What-if: example.com. PARTIAL" in result.text
 
 
 def test_whatif_unsupported_algorithm_downgrades_to_insecure(healthy):
-    candidate = dns.rdata.from_text(IN, T.DS, f"1 253 2 {'AB' * 32}")
+    candidate = cand(dns.rdata.from_text(IN, T.DS, f"1 253 2 {'AB' * 32}"), mode="replace")
     verdicts = whatif(healthy.run("example.com.", candidates=[candidate]))
-    assert verdicts["Replace"] == "SECURE → INSECURE"
+    assert verdicts["example.com."] == "SECURE → INSECURE"
 
 
 def test_whatif_does_not_affect_the_exit_code(healthy):
-    assert healthy.run("example.com.", candidates=[bad_ds(healthy)]).code == 0
+    assert healthy.run("example.com.", candidates=[bad_ds(healthy, mode="replace")]).code == 0
 
 
 def test_whatif_notes_a_fault_above_the_zone(healthy):
     com = healthy.zones[N("com.")]
     com.corrupt_sig(com.name, T.DNSKEY)
-    result = healthy.run("example.com.", candidates=[good_ds(healthy)])
-    assert "only this zone's own link" in result.text
+    set_ds(healthy, "example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
+    result = healthy.run("example.com.", candidates=[good_ds(healthy, mode="replace")])
+    verdict = whatif(result)["example.com."]
+    assert verdict.startswith("NO CHANGE; own link FIXES (BOGUS → SECURE)")
+    assert "because of com." in verdict
+
+
+@pytest.fixture
+def islands(world) -> World:
+    """example.com. and sub.example.com., both signed, neither with a DS."""
+    world.add_zone("example.com.", ds=False)
+    world.add_zone("sub.example.com.", ds=False)
+    return world
+
+
+def test_whatif_child_ds_alone_is_held_back_by_its_parent(islands):
+    result = islands.run("sub.example.com.", candidates=[good_ds(islands, "sub.example.com.")])
+    verdict = whatif(result)["sub.example.com."]
+    assert verdict.startswith("NO CHANGE; own link FIXES (INSECURE → SECURE)")
+    assert "because of example.com." in verdict
+
+
+def test_whatif_ds_at_two_levels_secures_both(islands):
+    result = islands.run(
+        "sub.example.com.",
+        candidates=[good_ds(islands, "example.com."), good_ds(islands, "sub.example.com.")],
+    )
+    assert whatif(result) == {
+        "example.com.": "FIXES (INSECURE → SECURE)",
+        "sub.example.com.": "FIXES (INSECURE → SECURE)",
+    }
+    assert "What-if: sub.example.com. FIXES (INSECURE → SECURE)" in result.text
+
+
+def test_whatif_parent_ds_breaks_a_child_with_a_stale_ds(islands):
+    set_ds(islands, "sub.example.com.", [dns.rdata.from_text(IN, T.DS, f"1 15 2 {'AB' * 32}")])
+    result = islands.run("sub.example.com.", candidates=[good_ds(islands, "example.com.")])
+    verdicts = whatif(result)
+    assert verdicts["example.com."] == "FIXES (INSECURE → SECURE)"
+    assert verdicts["sub.example.com."].startswith("BREAKS (INSECURE → BOGUS): DS 1/15/")
+    assert "no matching DNSKEY" in verdicts["sub.example.com."]
+    assert "What-if: sub.example.com. BREAKS (INSECURE → BOGUS)" in result.text
+
+
+def test_whatif_replace_and_add_for_one_zone_make_one_set(healthy):
+    # Replacing with a bad DS alone breaks the zone; adding the good one alongside keeps it.
+    candidates = [bad_ds(healthy, mode="replace"), good_ds(healthy, mode="add")]
+    verdicts = whatif(healthy.run("example.com.", candidates=candidates))
+    assert verdicts["example.com."] == "NO CHANGE, plus 1 dead path(s)"
+
+
+def test_whatif_ignores_a_ds_for_a_name_that_isnt_a_zone(healthy):
+    stray = cand(good_ds(healthy).rdata, "nope.example.com.")
+    result = healthy.run("example.com.", candidates=[stray, good_ds(healthy)])
+    assert "nope.example.com. isn't a zone checked on this run (it would be part of example.com.)" in result.text
+    assert whatif(result) == {"example.com.": "NO CHANGE"}
 
 
 # ---------------------------------------------------------------------------
@@ -1806,9 +1871,10 @@ OWNER = N("example.com.")
     [
         f"1 15 2 {DIGEST}",
         f"example.com. IN DS 1 15 2 {DIGEST}",
-        f"example.com. 3600 IN DS 1 15 2 {DIGEST}",
+        f"example.com 3600 IN DS 1 15 2 {DIGEST}",
         f"example.com. 3600 DS 1 15 2 {DIGEST}",
         f"EXAMPLE.COM. IN DS 1 15 2 {DIGEST}",
+        f"@ IN DS 1 15 2 {DIGEST}",
         f"example.com. IN DS 1 15 2 {DIGEST[:32]} {DIGEST[32:]}",
         f"example.com. IN DS 1 15 2 (\n  {DIGEST[:32]}\n  {DIGEST[32:]} )",
         f"; a comment\n\nexample.com. IN DS 1 15 2 {DIGEST} ; trailing\n",
@@ -1819,20 +1885,27 @@ OWNER = N("example.com.")
 def test_ds_formats_are_parsed(text):
     records = cd.parse_ds_text(text, "test", OWNER)
     assert len(records) == 1
-    assert records[0].key_tag == 1
-    assert records[0].digest.hex().upper() == DIGEST
+    owner, rd, _ = records[0]
+    assert owner == OWNER
+    assert rd.key_tag == 1
+    assert rd.digest.hex().upper() == DIGEST
 
 
 def test_several_records_are_parsed():
     text = f"1 15 2 {DIGEST}\n2 15 2 {DIGEST}\n"
-    assert [r.key_tag for r in cd.parse_ds_text(text, "test", OWNER)] == [1, 2]
+    assert [rd.key_tag for _, rd, _ in cd.parse_ds_text(text, "test", OWNER)] == [1, 2]
+
+
+def test_each_record_keeps_its_owner():
+    text = f"other.com IN DS 1 15 2 {DIGEST}\nsub.example.com. IN DS 2 15 2 {DIGEST}\n"
+    owners = [owner for owner, _, _ in cd.parse_ds_text(text, "test", OWNER)]
+    assert owners == [N("other.com."), N("sub.example.com.")]
 
 
 @pytest.mark.parametrize(
     "text, message",
     [
         ("garbage here", "test line 1"),
-        (f"\n\nother.com. IN DS 1 15 2 {DIGEST}", "test line 3: DS owner is other.com."),
         ("1 15 2 ZZ", "test line 1"),
         ("1 15 2 ABCD", "digest length inconsistent"),
         ("example.com. IN DS not numbers", "test line 1"),
@@ -1841,6 +1914,38 @@ def test_several_records_are_parsed():
 def test_ds_errors_name_the_line(text, message):
     with pytest.raises(cd.CheckError, match=message):
         cd.parse_ds_text(text, "test", OWNER)
+
+
+def test_command_line_candidates_carry_owner_and_mode(tmp_path):
+    path = tmp_path / "dsset"
+    path.write_text(f"sub.example.com. IN DS 3 15 2 {DIGEST}\n")
+    args = cd.parse_args(
+        [
+            "example.com",
+            "--ds", f"1 15 2 {DIGEST}",
+            "--ds-replace", f"com. IN DS 2 15 2 {DIGEST}",
+            "--ds-replace-file", str(path),
+        ]
+    )
+    found = [(str(c.owner), c.rdata.key_tag, c.mode) for c in cd.load_candidates(args, OWNER)]
+    assert found == [
+        ("example.com.", 1, "add"),
+        ("com.", 2, "replace"),
+        ("sub.example.com.", 3, "replace"),
+    ]
+
+
+def test_a_candidate_for_the_root_is_refused():
+    args = cd.parse_args(["example.com", "--ds", f". IN DS 1 15 2 {DIGEST}"])
+    with pytest.raises(cd.CheckError, match="use --trust-anchor"):
+        cd.load_candidates(args, OWNER)
+
+
+def test_trust_anchor_owner_must_be_the_root(tmp_path):
+    path = tmp_path / "anchors"
+    path.write_text(f"other.com. IN DS 1 15 2 {DIGEST}\n")
+    with pytest.raises(cd.CheckError, match="DS owner is other.com., expected ."):
+        cd.load_anchors(str(path))
 
 
 def test_built_in_anchors_parse():

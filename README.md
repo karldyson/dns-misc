@@ -136,8 +136,11 @@ its own faults separate from the inherited one.
 
 ### Options
 
-    --ds 'TEXT'         candidate DS record(s) to evaluate (repeatable)
-    --ds-file FILE      file of candidate DS records (repeatable; '-' = stdin)
+    --ds 'TEXT'         candidate DS record(s) to add to the zone's live DS set (repeatable)
+    --ds-file FILE      file of candidate DS records to add (repeatable; '-' = stdin)
+    --ds-replace 'TEXT' candidate DS record(s) to replace the zone's live DS set with (repeatable)
+    --ds-replace-file FILE
+                        file of candidate DS records to replace with (repeatable; '-' = stdin)
     --check NAME/TYPE   extra RRset to compare across servers (repeatable; e.g. www/A)
     --full-path         run the full checks on every zone from the root to the domain
     --ns-domains        run the full checks on the zones hosting the domain's nameservers
@@ -167,10 +170,30 @@ the colour when paging, use `--color always | less -R`.
 
 ### Testing a DS before publishing it
 
-`--ds` and `--ds-file` take full DS records, bare `tag alg digtype digest` or BIND `dsset-` files. Each
-candidate is checked against the live DNSKEY answers in two scenarios, replacing the current DS set
-and adding to it, and each gets a verdict: `FIXES`, `BREAKS`, `NO CHANGE`, `PARTIAL` or
-`SECURE → INSECURE`. Nothing is published.
+The DS flags describe the state you want. The tool shows what validators would see once it's
+published, and nothing is actually published.
+
+They take full DS records, bare `tag alg digtype digest` or BIND `dsset-` files. A record's owner
+names the zone it's for, so one run can test DS records for several zones on the path. A bare
+record, or the owner `@`, means the domain being checked. Owner names are absolute, with or without
+the trailing dot.
+
+* `--ds` and `--ds-file` add the record to the zone's live DS set, for example during a key rollover.
+* `--ds-replace` and `--ds-replace-file` replace the zone's live DS set. If any record for a zone is
+  a replace, that zone's new set is every record supplied for it.
+
+Each record is first checked against the zone's live DNSKEY answers. Then the chain of trust is
+worked out again from the root down, and every zone whose state would change is listed with a
+verdict: `FIXES`, `BREAKS`, `NO CHANGE`, `PARTIAL` or `SECURE → INSECURE`. That includes zones you
+supplied no DS for, such as a child whose stale DS starts to count once its parent becomes secure.
+If a zone's own link would change but it's still held back by an insecure or bogus parent, the
+verdict says so. A DS for a name that isn't one of the checked zones is reported and ignored, and
+the what-if results never change the exit code.
+
+For example, to test signed zones `second.top` and `third.second.top` before either has a DS:
+
+    ./check_domain.py third.second.top \
+        --ds-file dsset-second.top. --ds-file dsset-third.second.top.
 
 ### Scope
 
