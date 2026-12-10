@@ -3117,8 +3117,23 @@ def _signer_line(
 # ---------------------------------------------------------------------------
 
 
-def parse_ds_text(text: str, source: str, owner: Name) -> list:
-    """Parse DS records as full RRs, bare rdata or BIND dsset- file content."""
+@dataclass
+class Candidate:
+    """A DS the user might publish, for the zone named by its owner."""
+
+    owner: Name
+    rdata: object
+    mode: str = "add"  # "add" to the live DS set, or "replace" it
+    source: str = ""
+
+
+def parse_ds_text(text: str, source: str, default_owner: Name) -> list[tuple[Name, object, str]]:
+    """Parse DS records as full RRs, bare rdata or BIND dsset- file content.
+
+    Returns (owner, rdata, where) for each record. Bare rdata, a missing owner
+    and "@" mean default_owner; any other owner name is absolute, with or
+    without its trailing dot.
+    """
     records = []
     logical: list[tuple[int, str]] = []
     pending = ""
@@ -3146,6 +3161,7 @@ def parse_ds_text(text: str, source: str, owner: Name) -> list:
         if not tokens:
             continue
         upper = [t.upper() for t in tokens]
+        owner = default_owner
         if "DS" in upper:
             index = upper.index("DS")
             rdata_tokens = tokens[index + 1 :]
@@ -3154,11 +3170,9 @@ def parse_ds_text(text: str, source: str, owner: Name) -> list:
                 if token.isdigit() or token == "@" or token.upper() in ("IN", "CH", "HS"):
                     continue
                 try:
-                    found = dns.name.from_text(token, origin=owner)
+                    owner = dns.name.from_text(token, origin=dns.name.root)
                 except dns.exception.DNSException as exc:
                     raise CheckError(f"{where}: bad owner name {token!r}: {exc}") from exc
-                if found != owner:
-                    raise CheckError(f"{where}: DS owner is {found}, expected {owner}")
         elif tokens[0].isdigit():
             rdata_tokens = tokens
         else:
@@ -3167,7 +3181,7 @@ def parse_ds_text(text: str, source: str, owner: Name) -> list:
             rd = dns.rdata.from_text(IN, DS, " ".join(rdata_tokens))
         except Exception as exc:
             raise CheckError(f"{where}: can't parse as a DS record: {exc}") from exc
-        records.append(rd)
+        records.append((owner, rd, where))
     return records
 
 
@@ -3179,7 +3193,7 @@ def _dedupe_ds(records: Iterable) -> list:
 
 
 def whatif_verdict(current: str, scenario: str) -> str:
-    """How a candidate DS set compares with what's published now."""
+    """How a state after publishing compares with the state now."""
     if scenario == current:
         return "NO CHANGE"
     if scenario == "SECURE":
@@ -3193,58 +3207,147 @@ def whatif_verdict(current: str, scenario: str) -> str:
     return f"FIXES ({current} → {scenario})"
 
 
-def analyse_whatif(chain: Chain, candidates: list, now: float) -> list[Line]:
+@dataclass
+class WhatIf:
+    """One zone's chain-of-trust state now, and once the candidates are published."""
+
+    zone: Name
+    old_own: str
+    old_state: str
+    old_from: Name | None
+    new_own: str
+    new_state: str = "UNKNOWN"
+    new_from: Name | None = None
+    candidates: list[Candidate] = field(default_factory=list)
+    dead: int = 0
+
+    @property
+    def changed(self) -> bool:
+        return (self.old_own, self.old_state) != (self.new_own, self.new_state)
+
+    def verdict(self) -> str:
+        text = whatif_verdict(self.old_state, self.new_state)
+        if self.dead and self.new_state == "SECURE":
+            text += f", plus {self.dead} dead path(s)"
+        if self.new_from is not None and self.old_state != self.new_state:
+            text += f", inherited from {self.new_from}"
+        if self.old_own != self.new_own and self.old_state == self.new_state:
+            text += (
+                f"; own link {whatif_verdict(self.old_own, self.new_own)}, "
+                f"but still {self.new_state} because of {self.new_from}"
+            )
+        return text
+
+
+def desired_ds_sets(chain: Chain, candidates: list[Candidate]) -> list[list]:
+    """The DS sets the parent would serve: one per live DS variant when adding."""
+    new = [c.rdata for c in candidates]
+    if any(c.mode == "replace" for c in candidates):
+        return [_dedupe_ds(new)]
+    current = chain.ds_variants or [Variant("", None, set())]
+    return [_dedupe_ds(variant.rdatas + new) for variant in current]
+
+
+def whatif_states(
+    chains: dict[Name, Chain],
+    order: Iterable[Name],
+    overrides: dict[Name, list[Candidate]],
+    now: float,
+) -> dict[Name, WhatIf]:
+    """Every zone's state as it would be with the candidates published, parents first."""
+    results: dict[Name, WhatIf] = {}
+    for name in order:
+        chain = chains[name]
+        result = WhatIf(name, chain.own_state, chain.state, chain.inherited_from, chain.own_state)
+        candidates = overrides.get(name, [])
+        if candidates:
+            result.candidates = candidates
+            states = []
+            dead: set[bytes] = set()
+            for ds_rdatas in desired_ds_sets(chain, candidates):
+                for keys in chain.key_variants:
+                    # No parent, so no DS signature check: the parent would sign a DS it published.
+                    scratch = Chain(chain.zone, None, now, data_variants=chain.data_variants)
+                    state, _, entries = keyset_state(scratch, ds_rdatas, keys, now)
+                    states.append(state)
+                    dead |= {
+                        e.ds.to_digestable(dns.name.root) for e in entries if e.status == "dead"
+                    }
+            result.new_own = combine_states(states)
+            result.dead = len(dead)
+        result.new_state = result.new_own
+        parent = results.get(chain.parent.zone) if chain.parent is not None else None
+        if parent is not None and parent.new_state != "SECURE":
+            result.new_from = parent.new_from if parent.new_from is not None else parent.zone
+            result.new_state = {"PARTIAL": "BOGUS"}.get(parent.new_state, parent.new_state)
+        results[name] = result
+    return results
+
+
+def analyse_whatif(
+    report: Report, obs: Observations, candidates: list[Candidate]
+) -> tuple[list[Line], list[str]]:
+    """Section G, and the lines it adds to the summary."""
     lines: list[Line] = []
     section = "G. What-if DS"
 
-    def add(severity: Severity | None, text: str) -> None:
-        lines.append(Line(severity, text, chain.zone, section))
+    def add(text: str, zone: Name | None = None) -> None:
+        lines.append(Line(None, text, zone, section))
 
     if not candidates:
-        return lines
-    add(None, f"Current state of {chain.zone}: {chain.own_state}")
-    if chain.inherited_from is not None:
-        add(
-            None,
-            f"The chain above is {chain.state} because of {chain.inherited_from}, "
-            "so these verdicts describe only this zone's own link.",
+        return lines, []
+    chains = report.chains
+    overrides: dict[Name, list[Candidate]] = {}
+    for candidate in candidates:
+        if candidate.owner in chains:
+            overrides.setdefault(candidate.owner, []).append(candidate)
+            continue
+        enclosing = max(
+            (name for name in chains if candidate.owner.is_subdomain(name)),
+            key=lambda name: len(name.labels),
+            default=None,
         )
-    if not chain.key_variants:
-        add(None, "No DNSKEY answers are available to test candidates against.")
-        return lines
+        where = f" (it would be part of {enclosing})" if enclosing is not None else ""
+        add(
+            f"Ignored DS {ds_text(candidate.rdata)} for {candidate.owner} ({candidate.source}): "
+            f"{candidate.owner} isn't a zone checked on this run{where}, so its DS can't be tested"
+        )
+    if not overrides:
+        return lines, []
 
-    add(None, "Candidates:")
-    for ds in candidates:
-        for keys in chain.key_variants:
-            for entry in build_entries(chain.zone, ds, keys, now):
-                prefix = f"  DS {ds_text(ds)} with DNSKEY set {keys.label}:"
-                if entry.status == "ok":
-                    add(None, f"{prefix} matches key {key_tag(entry.key)}, which signs the DNSKEY set")
-                else:
-                    add(None, f"{prefix} {entry.reason}")
+    add("Candidates:")
+    for name in obs.chain_zones:
+        chain = chains[name]
+        for candidate in overrides.get(name, []):
+            prefix = f"  {name} DS {ds_text(candidate.rdata)} ({candidate.mode})"
+            if not chain.key_variants:
+                add(f"{prefix}: no DNSKEY answers to test it against", name)
+            for keys in chain.key_variants:
+                for entry in build_entries(name, candidate.rdata, keys, obs.now):
+                    label = f"{prefix} with DNSKEY set {keys.label}:"
+                    if entry.status == "ok":
+                        add(f"{label} matches key {key_tag(entry.key)}, which signs the DNSKEY set", name)
+                    else:
+                        add(f"{label} {entry.reason}", name)
 
-    scenarios: list[tuple[str, list]] = [("Replace", _dedupe_ds(candidates))]
-    current_sets = chain.ds_variants or [Variant("", None, set())]
-    for ds_set in current_sets:
-        label = "Add" if len(current_sets) == 1 else f"Add to DS set {ds_set.label}"
-        scenarios.append((label, _dedupe_ds(ds_set.rdatas + candidates)))
-
-    for label, ds_rdatas in scenarios:
-        states = []
-        dead: set[bytes] = set()
-        for keys in chain.key_variants:
-            scratch = Chain(chain.zone, chain.parent, now, data_variants=chain.data_variants)
-            state, _, entries = keyset_state(scratch, ds_rdatas, keys, now)
-            states.append(state)
-            dead |= {
-                e.ds.to_digestable(dns.name.root) for e in entries if e.status == "dead"
-            }
-        scenario = combine_states(states)
-        verdict = whatif_verdict(chain.own_state, scenario)
-        extra = f", plus {len(dead)} dead path(s)" if dead and scenario == "SECURE" else ""
-        add(None, f"{label}: {verdict}{extra}")
-    add(None, "Nothing has been published. Only live answers were compared.")
-    return lines
+    results = whatif_states(chains, obs.chain_zones, overrides, obs.now)
+    add("If published:")
+    summary: list[str] = []
+    for name in obs.chain_zones:
+        result = results[name]
+        if not result.candidates and not result.changed:
+            continue
+        text = result.verdict()
+        if not result.candidates and result.new_own == "BOGUS" and chains[name].reasons:
+            text += f": {chains[name].reasons[0]}"  # its own live fault, no longer masked
+        add(f"  {name} {text}", name)
+        verdict = whatif_verdict(result.old_state, result.new_state)
+        if name == obs.target or verdict.startswith(("BREAKS", "PARTIAL")):
+            summary.append(f"{name} {text}")
+    if obs.target in results and not any(s.startswith(f"{obs.target} ") for s in summary):
+        summary.insert(0, f"{obs.target} {whatif_verdict(results[obs.target].old_state, results[obs.target].new_state)}")
+    add("Nothing has been published. Only live answers were compared.")
+    return lines, summary
 
 
 # ---------------------------------------------------------------------------
@@ -3305,6 +3408,7 @@ class Report:
     chain_lines: list[Line] = field(default_factory=list)
     path_lines: list[Line] = field(default_factory=list)
     whatif_lines: list[Line] = field(default_factory=list)
+    whatif_summary: list[str] = field(default_factory=list)
     dependency_lines: list[Line] = field(default_factory=list)
     extra_lines: list[Line] = field(default_factory=list)
     chains: dict[Name, Chain] = field(default_factory=dict)
@@ -3395,7 +3499,7 @@ def analyse(
     if obs.full_path or obs.ns_domains:
         report.dependency_lines = _dependency_lines(obs, report, max_paths)
     if candidates:
-        report.whatif_lines = analyse_whatif(report.chains[obs.target], candidates, obs.now)
+        report.whatif_lines, report.whatif_summary = analyse_whatif(report, obs, candidates)
     return report
 
 
@@ -3725,9 +3829,8 @@ def render(report: Report, verbose: bool = False, out=None, colour: bool = False
         chain = report.chains.get(obs.target)
         if chain is not None:
             print(palette.words(f"Chain of trust for {obs.target}: {chain.verdict()}"), file=out)
-    for line in report.whatif_lines:
-        if line.text.startswith(("Replace:", "Add")):
-            print(palette.words(f"What-if: {line.text}"), file=out)
+    for text in report.whatif_summary:
+        print(palette.words(f"What-if: {text}"), file=out)
     problems = sorted(
         (line for line in all_lines if line.severity >= Severity.WARN and line.in_summary),
         key=lambda line: (-line.severity, line.zone != obs.target),
@@ -3750,8 +3853,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         epilog="Exit code: 0 no issues, 1 warnings only, 2 failures, 3 usage or runtime error.",
     )
     parser.add_argument("domain")
-    parser.add_argument("--ds", action="append", default=[], metavar="TEXT", help="candidate DS record(s) to evaluate")
-    parser.add_argument("--ds-file", action="append", default=[], metavar="FILE", help="file of candidate DS records ('-' = stdin)")
+    parser.add_argument("--ds", action="append", default=[], metavar="TEXT", help="candidate DS record(s) to add to the zone's live DS set (the owner names the zone; bare rdata means the domain)")
+    parser.add_argument("--ds-file", action="append", default=[], metavar="FILE", help="file of candidate DS records to add ('-' = stdin)")
+    parser.add_argument("--ds-replace", action="append", default=[], metavar="TEXT", help="candidate DS record(s) to replace the zone's live DS set with")
+    parser.add_argument("--ds-replace-file", action="append", default=[], metavar="FILE", help="file of candidate DS records to replace the live DS set with ('-' = stdin)")
     parser.add_argument("--check", action="append", default=[], metavar="NAME/TYPE", help="extra RRset to compare across servers, e.g. www/A")
     parser.add_argument("--full-path", action="store_true", help="run the full checks on every zone from the root to the domain")
     parser.add_argument("--ns-domains", action="store_true", help="run the full checks on the zones hosting the domain's nameservers")
@@ -3800,30 +3905,40 @@ def parse_extra_checks(items: list[str], target: Name) -> list[tuple[Name, dns.r
     return checks
 
 
-def load_candidates(args: argparse.Namespace, target: Name) -> list:
+def load_candidates(args: argparse.Namespace, target: Name) -> list[Candidate]:
+    sources: list[tuple[str, str, str]] = []
+    for flag, texts, mode in (("--ds", args.ds, "add"), ("--ds-replace", args.ds_replace, "replace")):
+        sources += [(text, f"{flag} #{index}", mode) for index, text in enumerate(texts, 1)]
+    for paths, mode in ((args.ds_file, "add"), (args.ds_replace_file, "replace")):
+        for path in paths:
+            try:
+                text = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+            except OSError as exc:
+                raise CheckError(f"can't read {path}: {exc}") from exc
+            if not parse_ds_text(text, path, target):
+                raise CheckError(f"{path}: no DS records found")
+            sources.append((text, path, mode))
     candidates = []
-    for index, text in enumerate(args.ds, 1):
-        candidates += parse_ds_text(text, f"--ds #{index}", target)
-    for path in args.ds_file:
-        try:
-            text = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
-        except OSError as exc:
-            raise CheckError(f"can't read {path}: {exc}") from exc
-        found = parse_ds_text(text, path, target)
-        if not found:
-            raise CheckError(f"{path}: no DS records found")
-        candidates += found
+    for text, source, mode in sources:
+        for owner, rd, where in parse_ds_text(text, source, target):
+            if owner == dns.name.root:
+                raise CheckError(f"{where}: a DS for the root isn't a candidate; use --trust-anchor")
+            candidates.append(Candidate(owner, rd, mode, source))
     return candidates
 
 
 def load_anchors(path: str | None) -> list:
     if path is None:
-        return parse_ds_text(ROOT_ANCHORS, "built-in anchors", dns.name.root)
+        return [rd for _, rd, _ in parse_ds_text(ROOT_ANCHORS, "built-in anchors", dns.name.root)]
     try:
         text = open(path, encoding="utf-8").read()
     except OSError as exc:
         raise CheckError(f"can't read {path}: {exc}") from exc
-    anchors = parse_ds_text(text, path, dns.name.root)
+    anchors = []
+    for owner, rd, where in parse_ds_text(text, path, dns.name.root):
+        if owner != dns.name.root:
+            raise CheckError(f"{where}: DS owner is {owner}, expected .")
+        anchors.append(rd)
     if not anchors:
         raise CheckError(f"{path}: no DS records found")
     return anchors
